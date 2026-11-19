@@ -1,0 +1,25 @@
+name: eod-pulse-analysis
+channels:
+  - conda-forge
+dependencies:
+  - python=3.11
+  - pip
+  - tk
+  - numpy
+  - pandas
+  - scipy
+  - matplotlib
+  - scikit-learn
+  - seaborn
+  - joblib
+  - pyarrow
+  - pywavelets
+  - opencv
+  - python-sounddevice
+  - pysoundfile
+  - pip:
+      - audioio
+      - mat73
+      - thunderfish
+      - thunderlab
+      - diptest
