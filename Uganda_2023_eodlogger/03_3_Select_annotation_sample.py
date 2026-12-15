@@ -5,11 +5,13 @@
 Draws the events to annotate for the fish-tracking ground truth (plan 2026-11-06, workstream A2).
 Run once per annotation round.
 
-Pool: every <site>/<session>/01_*/track/tracked_event_summary.csv under `root` (04_1 output of the
-existing extractions). Each event gets a system (JR / LN / PL / SL from the site folder), a stratum
-(tracker class x duration tercile, or 'hard') and the paths of its extraction and track folders.
+Pool: every <session>/track/tracked_event_summary.csv under `root` (04_1 output of the 2026-11 extraction, one
+folder per logger and date). Each event gets a system (JR / LN / PL / SL) and a development/test split from
+`session_info`; only the splits in `splits_to_draw` are drawn. A stratum (tracker class x duration tercile, or
+'hard') and the paths of the extraction and track folders are added.
 Excluded: events drawn in earlier rounds (annotation_sample_round*.csv in `output_folder`), events
-already annotated (annotations*.json next to the extraction folders or listed in `old_annotation_jsons`).
+already annotated (round_*/*.json in `output_folder` or listed in `old_annotation_jsons`; matched on extraction
+folder plus stem, since stems repeat between extraction runs).
 Within each system x stratum the quota is spread over the sessions in a round-robin over the season
 (one event per session per pass, sessions in date order), so every session and both halves of the
 season are represented; the RNG is seeded.
@@ -32,11 +34,25 @@ import re
 import numpy as np
 import pandas as pd
 
-root = r'F:\\'
-output_folder = r'F:\Tracking Results\annotation_rounds'
+root = r'D:\Uganda_extractions_intermediate'
+output_folder = r'D:\Uganda_ground_truth\annotation_rounds'
 round_number = 1
 seed = 20261106
-old_annotation_jsons = []   # JSON files of the 41 old annotated events (excluded from the pool); fill in when known
+old_annotation_jsons = []   # extra annotation JSONs whose events are excluded from the pool
+splits_to_draw = ['dev']    # the test sessions stay untouched until the final evaluation
+
+# Session folders of the 2026-11 extraction (<logger>_<date>): site, system and the development/test split
+# (split by session, so that fish, electrodes and noise of a session never appear on both sides)
+session_info = {
+    'L5_20231011': ('Juma_L5', 'JR', 'dev'), 'L5_20231106': ('Juma_L5', 'JR', 'dev'),
+    'L6_20231016': ('Juma_L6', 'JR', 'dev'), 'L6_20231125': ('Juma_L6', 'JR', 'test'),
+    'L7_20231023': ('LN_L7', 'LN', 'dev'), 'L7_20231106': ('LN_L7', 'LN', 'dev'),
+    'L9_20231106': ('LN_L9', 'LN', 'dev'), 'L8_20231023': ('LN_L8', 'LN', 'test'),
+    'L3_20231108': ('PL_L3_ground', 'PL', 'dev'), 'L4_20231122': ('PL_L4_surface', 'PL', 'dev'),
+    'L10_20231025': ('PL_L10_stream', 'PL', 'dev'), 'L9_20231018': ('PL_L9_stream', 'PL', 'test'),
+    'L2_20231011': ('SL_L2_ground', 'SL', 'dev'), 'L2_20231025': ('SL_L2_ground', 'SL', 'dev'),
+    'L1_20231101': ('SL_L1_surface', 'SL', 'dev'), 'L1_20231018': ('SL_L1_surface', 'SL', 'test'),
+}
 
 # criteria for the clean strata
 min_pulses = 100
@@ -44,38 +60,54 @@ min_assignment_rate = 0.9
 duration_edges_s = [0, 5, 30, np.inf]   # terciles: brief / medium / long
 duration_labels = ['brief', 'medium', 'long']
 
-# quota per system and stratum for this round
+# quota per system and stratum for this round (events with 3 or more tracked fish fall into 'hard':
+# they are rarely annotatable; multi-fish events are synthesised from verified 1- and 2-fish events instead)
 quota = {
-    '1fish_brief': 10, '1fish_medium': 10, '1fish_long': 10,
-    '2fish_brief': 5, '2fish_medium': 5, '2fish_long': 5,
-    'hard': 5,
+    '1fish_brief': 5, '1fish_medium': 10, '1fish_long': 5,
+    '2fish_brief': 8, '2fish_medium': 8, '2fish_long': 8,
+    'hard': 6,
 }
-system_of_site = {'Juma': 'JR', 'LN': 'LN', 'PL': 'PL', 'SL': 'SL'}
 
 os.makedirs(output_folder, exist_ok=True)
 rng = np.random.default_rng(seed + round_number)
 
-summary_files = sorted(glob.glob(os.path.join(root, '*_L*', '*', '01_*', 'track', 'tracked_event_summary.csv')))
+
+def session_name(extraction_folder):
+    return os.path.basename(os.path.normpath(str(extraction_folder))).lower()
+
+
+def event_key(extraction_folder, stem):
+    # annotation JSONs key events by stem; stems repeat between extraction runs and the data may move to another
+    # drive, so an event is identified by session folder name plus stem
+    return (session_name(extraction_folder), stem)
+
+
+summary_files = sorted(glob.glob(os.path.join(root, '*_[0-9]*', 'track', 'tracked_event_summary.csv')))
 print(f"{len(summary_files)} track folders found under {root}")
 pool_parts = []
 for f in summary_files:
     track_folder = os.path.dirname(f)
     extraction_folder = os.path.dirname(track_folder)
-    session_folder = os.path.dirname(extraction_folder)
-    site = os.path.basename(os.path.dirname(session_folder))
+    session_dir = os.path.basename(extraction_folder)
+    if session_dir not in session_info:
+        print(f"  {session_dir}: not in session_info, skipped")
+        continue
+    site, system, split = session_info[session_dir]
     d = pd.read_csv(f)
     if len(d) == 0:
         continue
     d['site'] = site
-    d['system'] = system_of_site[site.split('_')[0]]
-    d['session'] = site + '_' + os.path.basename(session_folder)
-    d['date'] = pd.to_datetime(re.match(r'\d{8}', os.path.basename(session_folder)).group(0), format='%Y%m%d')
+    d['system'] = system
+    d['split'] = split
+    d['session'] = site + '_' + session_dir.split('_')[1]
+    d['date'] = pd.to_datetime(session_dir.split('_')[1], format='%Y%m%d')
     d['extraction_folder'] = extraction_folder
     d['track_folder'] = track_folder
     pool_parts.append(d)
 pool = pd.concat(pool_parts, ignore_index=True)
+pool = pool[pool['split'].isin(splits_to_draw)].reset_index(drop=True)
 pool['event_id'] = pool['event_id'].astype(int)
-print(f"pool: {len(pool)} events, {pool['session'].nunique()} sessions, systems {pool['system'].value_counts().to_dict()}")
+print(f"pool ({'/'.join(splits_to_draw)}): {len(pool)} events, {pool['session'].nunique()} sessions, systems {pool['system'].value_counts().to_dict()}")
 
 # base stem of each event (file name prefix of its eod table), needed by the annotation tool;
 # one directory listing per extraction folder instead of one glob per event
@@ -109,27 +141,27 @@ for f in sorted(glob.glob(os.path.join(output_folder, 'annotation_sample_round*.
     d = pd.read_csv(f)
     d['round'] = k
     drawn_before = pd.concat([drawn_before, d[drawn_before.columns]], ignore_index=True)
-drawn_keys = set(zip(drawn_before['extraction_folder'], drawn_before['event_id'].astype(int)))
+drawn_keys = set(zip([session_name(p) for p in drawn_before['extraction_folder']], drawn_before['event_id'].astype(int)))
 
-annotated = {}   # base_stem -> (category, fish_count)
-annotation_files = sorted(set(glob.glob(os.path.join(root, '*_L*', '*', 'annotations*.json')) +
-                              glob.glob(os.path.join(root, '*_L*', '*', '01_*', 'annotations*.json')) +
-                              list(old_annotation_jsons)))
+annotated = {}   # (extraction folder, base_stem) -> (category, fish_count)
+annotation_files = sorted(set(glob.glob(os.path.join(output_folder, 'round_*', '*.json')) + list(old_annotation_jsons)))
 for f in annotation_files:
     with open(f) as fh:
         data = json.load(fh)
+    events_folder = data.get('metadata', {}).get('events_folder', '')
     for stem, category in data.get('annotations', {}).items():
         if category == 'unannotated':
             continue
-        annotated[stem] = (category, data.get('fish_counts', {}).get(stem, ''))
+        annotated[event_key(events_folder, stem)] = (category, data.get('fish_counts', {}).get(stem, ''))
 print(f"{len(annotation_files)} annotation files, {len(annotated)} annotated events (excluded from this round)")
 
 # yield report of the previous rounds
 if len(drawn_before):
     drawn_before['status'] = 'not annotated'
-    for i, stem in enumerate(drawn_before['base_stem']):
-        if stem in annotated:
-            category, count = annotated[stem]
+    for i, (folder, stem) in enumerate(zip(drawn_before['extraction_folder'], drawn_before['base_stem'])):
+        key = event_key(folder, stem)
+        if key in annotated:
+            category, count = annotated[key]
             if category == 'clear_fish' and str(count) not in ('', 'unclear', 'None'):
                 drawn_before.loc[i, 'status'] = f'verified_{count}fish'
             elif category == 'clear_fish':
@@ -142,8 +174,8 @@ if len(drawn_before):
     print("verified fish counts per system:")
     print(pd.crosstab(verified['system'], verified['status']).to_string())
 
-eligible = pool[[(e, i) not in drawn_keys for e, i in zip(pool['extraction_folder'], pool['event_id'])]]
-eligible = eligible[~eligible['base_stem'].isin(annotated.keys())].reset_index(drop=True)
+eligible = pool[[(session_name(e), i) not in drawn_keys for e, i in zip(pool['extraction_folder'], pool['event_id'])]]
+eligible = eligible[[event_key(e, s) not in annotated for e, s in zip(eligible['extraction_folder'], eligible['base_stem'])]].reset_index(drop=True)
 print(f"\neligible after exclusions: {len(eligible)}")
 
 # draw: per system x stratum, round-robin over sessions in date order
@@ -167,7 +199,7 @@ for system in sorted(eligible['system'].unique()):
         drawn.extend(picked)
 sample = pd.DataFrame(drawn)
 sample['round'] = round_number
-columns = ['round', 'system', 'site', 'session', 'date', 'extraction_folder', 'track_folder', 'event_id', 'base_stem', 'stratum',
+columns = ['round', 'system', 'split', 'site', 'session', 'date', 'extraction_folder', 'track_folder', 'event_id', 'base_stem', 'stratum',
            'n_fish_total', 'assignment_rate', 'duration_seconds', 'n_eods', 'n_channels', 'mean_ipi_seconds', 'ipi_cv', 'max_amplitude']
 sample = sample[columns].sort_values(['system', 'session', 'event_id']).reset_index(drop=True)
 out_file = os.path.join(output_folder, f'annotation_sample_round{round_number}.csv')
