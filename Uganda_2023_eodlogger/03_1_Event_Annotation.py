@@ -495,10 +495,10 @@ class EventAnnotationTool:
         self.sample_strata = {}
         self.apply_sample_filter()
         
-        # Initialize annotations and fish count dictionaries
-        self.annotations = {e['base_stem']: 'unannotated' for e in self.event_files}
-        self.fish_counts = {}  # Will be populated as needed
-        self.event_flags = {}
+        # Events of this folder start as 'unannotated'; annotations, fish counts and flags of folders opened
+        # earlier in this session (or loaded from a JSON) are kept, so one saved JSON holds all sessions
+        for e in self.event_files:
+            self.annotations.setdefault(e['base_stem'], 'unannotated')
         
         # Update progress bar
         self.progress['maximum'] = len(self.event_files)
