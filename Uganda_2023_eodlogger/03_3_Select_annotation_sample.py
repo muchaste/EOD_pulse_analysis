@@ -9,14 +9,14 @@ Pool: every <session>/track/tracked_event_summary.csv under `root` (04_1 output 
 folder per logger and date). Each event gets a system (JR / LN / PL / SL) and a development/test split from
 `session_info`; only the splits in `splits_to_draw` are drawn. A stratum (tracker class x duration tercile, or
 'hard') and the paths of the extraction and track folders are added.
-Excluded: events drawn in earlier rounds (annotation_sample_round*.csv in `output_folder`), events
-already annotated (round_*/*.json in `output_folder` or listed in `old_annotation_jsons`; matched on extraction
-folder plus stem, since stems repeat between extraction runs).
+Excluded: events drawn in earlier rounds (annotation_sample_round*.csv in `output_folder`; this covers every
+annotated event, since only sampled events are annotated).
 Within each system x stratum the quota is spread over the sessions in a round-robin over the season
 (one event per session per pass, sessions in date order), so every session and both halves of the
 season are represented; the RNG is seeded.
 
-Yield report: for the previous rounds the annotation JSONs are matched to the sample CSVs and the
+Yield report: for the previous rounds the complete annotation JSONs (`annotation_json_files`) are matched to
+the sample CSVs and the
 counts of verified (clear_fish with a fish count), unclear, noise and not yet annotated events are
 printed per system x stratum, so the quotas / criteria of this round can be adjusted below.
 
@@ -38,7 +38,11 @@ root = r'D:\Uganda_extractions_intermediate'
 output_folder = r'D:\Uganda_ground_truth\annotation_rounds'
 round_number = 1
 seed = 20261106
-old_annotation_jsons = []   # extra annotation JSONs whose events are excluded from the pool
+# One complete annotation JSON per finished round (the other JSONs in the round folders are intermediate backups);
+# used for the yield report. Same list as in 03_4_Compile_ground_truth.py.
+annotation_json_files = [
+    os.path.join(output_folder, 'round_1', 'annotations_round1_merged.json'),
+]
 splits_to_draw = ['dev']    # the test sessions stay untouched until the final evaluation
 
 # Session folders of the 2026-11 extraction (<logger>_<date>): site, system and the development/test split
@@ -143,17 +147,17 @@ for f in sorted(glob.glob(os.path.join(output_folder, 'annotation_sample_round*.
     drawn_before = pd.concat([drawn_before, d[drawn_before.columns]], ignore_index=True)
 drawn_keys = set(zip([session_name(p) for p in drawn_before['extraction_folder']], drawn_before['event_id'].astype(int)))
 
-annotated = {}   # (extraction folder, base_stem) -> (category, fish_count)
-annotation_files = sorted(set(glob.glob(os.path.join(output_folder, 'round_*', '*.json')) + list(old_annotation_jsons)))
-for f in annotation_files:
+annotated = {}   # (session folder, base_stem) -> (category, fish_count)
+# an annotation JSON holds events of several session folders; the folder of each event comes from the sample CSVs
+folder_of_stem = dict(zip(drawn_before['base_stem'], drawn_before['extraction_folder']))
+for f in annotation_json_files:
     with open(f) as fh:
         data = json.load(fh)
-    events_folder = data.get('metadata', {}).get('events_folder', '')
     for stem, category in data.get('annotations', {}).items():
-        if category == 'unannotated':
+        if category == 'unannotated' or stem not in folder_of_stem:
             continue
-        annotated[event_key(events_folder, stem)] = (category, data.get('fish_counts', {}).get(stem, ''))
-print(f"{len(annotation_files)} annotation files, {len(annotated)} annotated events (excluded from this round)")
+        annotated[event_key(folder_of_stem[stem], stem)] = (category, data.get('fish_counts', {}).get(stem, ''))
+print(f"{len(annotation_json_files)} annotation files, {len(annotated)} annotated events of earlier rounds")
 
 # yield report of the previous rounds
 if len(drawn_before):
