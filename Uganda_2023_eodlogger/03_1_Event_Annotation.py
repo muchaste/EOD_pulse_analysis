@@ -280,15 +280,18 @@ class EventAnnotationTool:
         """Keep only the events of the opened folder that are in the loaded sample; set the tracking folder."""
         if self.sample_df is None or not self.events_folder:
             return
-        folder_norm = os.path.normcase(os.path.normpath(str(self.events_folder)))
-        rows = self.sample_df[[os.path.normcase(os.path.normpath(str(p))) == folder_norm for p in self.sample_df['extraction_folder']]]
+        # match on the session folder name, not the full path: the sample stays valid when the data is copied to another drive
+        folder_name = os.path.basename(os.path.normpath(str(self.events_folder))).lower()
+        rows = self.sample_df[[os.path.basename(os.path.normpath(str(p))).lower() == folder_name for p in self.sample_df['extraction_folder']]]
         if len(rows) == 0:
             messagebox.showwarning("Sample", "No sampled events in this folder")
             return
         stems = set(rows['base_stem'])
         self.event_files = [e for e in self.event_files if e['base_stem'] in stems]
         self.sample_strata = dict(zip(rows['base_stem'], rows['stratum']))
-        track_folder = Path(str(rows['track_folder'].iloc[0]))
+        track_folder = Path(str(self.events_folder)) / 'track'
+        if not track_folder.exists():
+            track_folder = Path(str(rows['track_folder'].iloc[0]))
         if track_folder.exists():
             self.tracking_folder = track_folder
             n_tracked = len(list(self.tracking_folder.glob("*_tracked.csv")))
