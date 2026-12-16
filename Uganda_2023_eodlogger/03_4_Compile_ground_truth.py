@@ -10,7 +10,8 @@ data_root/<session> (+ /track), so the data can be moved to another drive by cha
 event must be in a sample CSV, and a stem must belong to one session folder only.
 
 Per event the annotated fish count N decides which fish are valid: the N corrected fish ids with the most
-pulses are valid, all other ids are invalid (stray pulses, split-off fragments), unassigned pulses stay -1.
+pulses are valid, all other ids are invalid (stray pulses, split-off fragments: 'minor_fish'), pulses marked
+invalid in 03_1 (fish id -2) are 'invalid', unassigned pulses stay -1. Only 'valid' pulses carry a gt_fish.
 Events annotated as unclear / noise / ambiguous or without a count are listed in the event table but get
 no pulse rows. Where an event appears in several JSONs, the later one in annotation_json_files wins.
 
@@ -39,6 +40,7 @@ os.makedirs(output_folder, exist_ok=True)
 # events whose largest invalid fish has more than this share of the smallest valid fish's pulses are flagged as a close call
 minor_ratio_flag = 0.5
 small_fish_pulses = 15
+invalid_fish_id = -2   # pulses marked invalid in 03_1 ('i'); -1 = left unassigned by the tracker
 
 sample_parts = [pd.read_csv(f) for f in sorted(glob.glob(sample_csv_pattern))]
 sample = pd.concat(sample_parts, ignore_index=True)
@@ -139,11 +141,13 @@ for stem, rec in records.items():
     gt_fish = np.full(len(pulses), -1)
     for rank, fish_id in enumerate(valid_ids):
         gt_fish[corrected_ids == fish_id] = rank
-    pulse_status = np.where(gt_fish >= 0, 'valid', np.where(corrected_ids >= 0, 'minor_fish', 'unassigned'))
+    pulse_status = np.where(gt_fish >= 0, 'valid', np.where(corrected_ids >= 0, 'minor_fish',
+                            np.where(corrected_ids == invalid_fish_id, 'invalid', 'unassigned')))
 
     row['status'] = 'included'
     row['n_valid_pulses'] = int((gt_fish >= 0).sum())
     row['n_minor_pulses'] = int((pulse_status == 'minor_fish').sum())
+    row['n_invalid_pulses'] = int((pulse_status == 'invalid').sum())
     row['n_unassigned_pulses'] = int((pulse_status == 'unassigned').sum())
     row['pulses_per_valid_fish'] = ';'.join(str(c) for c in counts[:n_fish])
     row['minor_to_valid_ratio'] = float(counts[n_fish] / counts[n_fish - 1]) if len(ids) > n_fish else 0.0
