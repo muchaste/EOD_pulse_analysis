@@ -16,7 +16,8 @@ Features:
   sets the tracking folder; 'g' flags a reappearing single fish (trail_gaps); '[' ']' step through
   30 s windows of long events, 'w' shows the whole event
 - Pulse-level corrections: lasso on the IPI / location / amplitude panel selects pulses, a digit
-  assigns them to that fish ('n' = new fish, Esc clears); stored per pulse (p1_idx_channel -> fish)
+  assigns them to that fish ('n' = new fish, 'i' = invalid pulse, stored as fish -2; Esc clears);
+  stored per pulse (p1_idx_channel -> fish)
 - Extract comprehensive features for each event
 - Save annotated dataset for training filtering models
 
@@ -63,6 +64,8 @@ ANNOTATION_CATEGORIES = {
 
 FISH_COLORS = plt.get_cmap('tab10').colors + plt.get_cmap('Set2').colors
 UNASSIGNED_COLOR = (0.6, 0.6, 0.6)
+INVALID_FISH_ID = -2   # pulse marked invalid by the annotator ('i'): not a fish pulse / not to be used; -1 = left unassigned by the tracker
+INVALID_COLOR = (0.0, 0.0, 0.0)
 
 class EventAnnotationTool:
     def __init__(self):
@@ -220,6 +223,7 @@ class EventAnnotationTool:
         for digit in [0, 4, 5, 6, 7, 8, 9]:
             self.root.bind(f'<Key-{digit}>', self.handle_key_digit)  # fish counts 4-9 / lasso assignment 0-9
         self.root.bind('<Key-n>', self.handle_key_n)  # lasso selection -> new fish
+        self.root.bind('<Key-i>', self.handle_key_i)  # lasso selection -> invalid pulses
         self.root.bind('<Escape>', lambda e: self.clear_selection())
         self.root.bind('<Key-a>', self.handle_key_a)  # accept the (corrected) tracker fish count
         self.root.bind('<Key-u>', self.handle_key_u)  # For 'unclear' fish count
@@ -359,6 +363,7 @@ class EventAnnotationTool:
                 if key in pulse_corr:
                     self.current_fish_ids[i] = int(pulse_corr[key])
         self.tracker_results[event_id]['corrected_n_fish'] = int(len(set(self.current_fish_ids[self.current_fish_ids >= 0])))
+        self.tracker_results[event_id]['n_invalid'] = int((self.current_fish_ids == INVALID_FISH_ID).sum())
         self.tracker_results[event_id]['n_pulse_corrections'] = len(pulse_corr)
 
     def apply_corrections_to_ids(self, fish_ids, corrections):
@@ -397,7 +402,7 @@ class EventAnnotationTool:
 
     def on_lasso(self, ax_panel, vertices):
         """Lasso callback: pulses inside the drawn path on this panel join the selection; a digit then
-        assigns the selection to that fish (n = new fish), Escape clears it."""
+        assigns the selection to that fish (n = new fish, i = invalid), Escape clears it."""
         if ax_panel not in self.panel_points or len(vertices) < 3:
             return
         x, y = self.panel_points[ax_panel]
@@ -410,17 +415,18 @@ class EventAnnotationTool:
             inside = path.contains_points(np.column_stack([x, y]))
         inside = inside & ~np.isnan(y)
         self.lasso_selected |= set(np.where(inside)[0].tolist())
-        self.correction_status.config(text=f"{len(self.lasso_selected)} pulses selected: press fish number (0-9), n = new fish, Esc = clear")
+        self.correction_status.config(text=f"{len(self.lasso_selected)} pulses selected: press fish number (0-9), n = new fish, i = invalid, Esc = clear")
         self.keep_xlim = self.ax.get_xlim()
         self.update_plot()
 
     def assign_selection_to_fish(self, fish):
-        """Store the lasso selection as pulse-level corrections for the current event and re-render."""
+        """Store the lasso selection as pulse-level corrections for the current event and re-render
+        (fish = fish id, 'n' = new fish, INVALID_FISH_ID = invalid pulses)."""
         if not self.lasso_selected or self.current_eod_table is None:
             return
         event_id = self.event_files[self.current_event_idx]['base_stem']
         if fish == 'n':
-            fish = int(self.current_fish_ids.max()) + 1 if self.current_fish_ids is not None and len(self.current_fish_ids) else 0
+            fish = max(int(self.current_fish_ids.max()), -1) + 1 if self.current_fish_ids is not None and len(self.current_fish_ids) else 0
         corr = self.pulse_corrections.setdefault(event_id, {})
         p1 = self.current_eod_table['p1_idx'].values
         ch = self.current_eod_table['eod_channel'].values
@@ -429,7 +435,8 @@ class EventAnnotationTool:
         n_assigned = len(self.lasso_selected)
         self.lasso_selected = set()
         self.load_tracking(event_id)
-        self.correction_status.config(text=f"{n_assigned} pulses -> fish {fish}; pulse-level corrections: {len(corr)}")
+        target = 'invalid' if fish == INVALID_FISH_ID else f'fish {fish}'
+        self.correction_status.config(text=f"{n_assigned} pulses -> {target}; pulse-level corrections: {len(corr)}")
         self.keep_xlim = self.ax.get_xlim()
         self.update_display()
 
@@ -790,7 +797,8 @@ class EventAnnotationTool:
             tr = self.tracker_results[event_id]
             per_fish = ', '.join(f"{f}: {n}" for f, n in tr['tracker_pulses_per_fish'].items())
             line3 = (f"Tracker {tr['tracker_n_fish']} fish (pulses {per_fish}; unassigned {tr['n_unassigned']})   ->   "
-                     f"corrected {tr['corrected_n_fish']} fish, {tr.get('n_pulse_corrections', 0)} pulse corrections   ['a' accepts]")
+                     f"corrected {tr['corrected_n_fish']} fish, {tr.get('n_pulse_corrections', 0)} pulse corrections, "
+                     f"{tr.get('n_invalid', 0)} invalid   ['a' accepts]")
         
         self.info_text.insert(1.0, line1 + "\n" + line2 + "\n" + line3)
 
@@ -803,7 +811,8 @@ class EventAnnotationTool:
             "  g   toggle trail_gaps (one fish that leaves and reappears)\n"
             "  [ ] step 30 s windows, w whole event; Left/Right previous/next event; Space play audio\n"
             "  Lasso (left drag) on the IPI / location / amplitude panel selects pulses; l = leave toolbar zoom/pan mode\n"
-            "  (or click the active toolbar button again); then 0-9 assigns them to that fish, n = new fish, Esc clears\n"
+            "  (or click the active toolbar button again); then 0-9 assigns them to that fish, n = new fish,\n"
+            "  i = invalid (not a fish pulse / not to be used: black crosses, excluded from the ground truth), Esc clears\n"
             "  Correction entry: m A B = merge fish B into A, d A = drop fish A, r = reset all corrections of the event\n\n"
             "Convention\n"
             "  1 fish: one continuous trail (one IPI band, one location trace, one amplitude envelope);\n"
@@ -864,6 +873,7 @@ class EventAnnotationTool:
             fish_color = {f: (UNASSIGNED_COLOR if f < 0 else FISH_COLORS[i % len(FISH_COLORS)])
                           for i, f in enumerate([f for f in fish_present if f >= 0])}
             fish_color[-1] = UNASSIGNED_COLOR
+            fish_color[INVALID_FISH_ID] = INVALID_COLOR
             marker_colors = np.array([fish_color[f] for f in self.current_fish_ids])
             x_pulse = self.current_eod_table['p1_idx'].values
             t_pulse = pd.to_datetime(self.current_eod_table['timestamp']).values.astype('datetime64[ns]').astype(np.int64) / 1e9
@@ -878,10 +888,11 @@ class EventAnnotationTool:
             self.panel_points = {ax_ipi: (x_pulse, y_ipi), ax_loc: (x_pulse, y_loc), ax_amp: (x_pulse, y_amp)}
             for f in fish_present:
                 m = self.current_fish_ids == f
-                label = f'fish {f} (n={m.sum()})' if f >= 0 else f'unassigned (n={m.sum()})'
-                ax_ipi.plot(x_pulse[m], y_ipi[m], '.', ms=3, color=fish_color[f], label=label)
-                ax_loc.plot(x_pulse[m], y_loc[m], '.', ms=3, color=fish_color[f])
-                ax_amp.plot(x_pulse[m], y_amp[m], '.', ms=3, color=fish_color[f])
+                label = f'fish {f} (n={m.sum()})' if f >= 0 else (f'invalid (n={m.sum()})' if f == INVALID_FISH_ID else f'unassigned (n={m.sum()})')
+                marker = 'x' if f == INVALID_FISH_ID else '.'
+                ax_ipi.plot(x_pulse[m], y_ipi[m], marker, ms=3, color=fish_color[f], label=label)
+                ax_loc.plot(x_pulse[m], y_loc[m], marker, ms=3, color=fish_color[f])
+                ax_amp.plot(x_pulse[m], y_amp[m], marker, ms=3, color=fish_color[f])
             if len(self.lasso_selected) > 0:
                 sel = np.array(sorted(self.lasso_selected))
                 for ax_p, (xp, yp) in self.panel_points.items():
@@ -1190,6 +1201,11 @@ class EventAnnotationTool:
         """Key 'n' - assign a lasso selection to a new fish"""
         if not self.keyboard_target_is_entry() and self.lasso_selected:
             self.assign_selection_to_fish('n')
+
+    def handle_key_i(self, event):
+        """Key 'i' - mark a lasso selection as invalid pulses"""
+        if not self.keyboard_target_is_entry() and self.lasso_selected:
+            self.assign_selection_to_fish(INVALID_FISH_ID)
 
     def handle_key_a(self, event):
         """Key 'a' - accept the (corrected) tracker fish count"""
@@ -1523,7 +1539,7 @@ class EventAnnotationTool:
         print("  3 - Ambiguous")
         print("  while waiting for a fish count: 1-9, a = accept tracker count, u = unclear")
         print("  g - toggle trail_gaps flag; [ ] - step 30 s windows, w - whole event")
-        print("  Lasso on the IPI/location/amplitude panel selects pulses; 0-9 assigns them to that fish, n = new fish, Esc = clear")
+        print("  Lasso on the IPI/location/amplitude panel selects pulses; 0-9 assigns them to that fish, n = new fish, i = invalid, Esc = clear")
         print("  Fish correction entry: m A B (merge B into A), d A (drop A), r (reset)")
         print("  ← → - Navigate events")
         print("  Space - Play audio")
