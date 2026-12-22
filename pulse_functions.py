@@ -1879,6 +1879,50 @@ def calc_fwhm_width(eod_waveforms, snippet_p1_idc, rate, interp_factor=1):
 
     return fwhm_widths
 
+def calc_main_phase_fwhm(eod_waveforms, snippet_p1_idc, snippet_p2_idc, snippet_p3_idc, rate, interp_factor=1):
+    """
+    Calculate the full width at half maximum (FWHM) of the largest phase of each waveform.
+
+    Unlike the distance between two phases (eod_width_us of bi-/triphasic pulses) this width
+    does not depend on which neighbouring phase is the larger one (first or third phase of a
+    triphasic pulse) and is not quantised to whole samples. The largest phase is chosen among
+    the labelled phases (P1, P2 and, if found, P3) after subtracting a straight baseline through
+    the two ends of the snippet.
+
+    Parameters
+    ----------
+    eod_waveforms : list of 1-D arrays
+        Variable-length waveform snippets, as returned by extract_pulse_snippets().
+    snippet_p1_idc, snippet_p2_idc, snippet_p3_idc : 1-D arrays
+        Indices of the labelled phases within each snippet. -1 (P2 of P1-only snippets, P3 not
+        found) is ignored.
+    rate : int
+        Sample rate of the original signal (before interpolation).
+    interp_factor : int, optional
+        Interpolation factor applied to the waveforms (default 1, no interpolation).
+
+    Returns
+    -------
+    fwhm_widths : 1-D array
+        FWHM width of the largest phase in microseconds for each waveform (NaN if no labelled
+        phase lies inside the snippet).
+    """
+    corrected_waveforms = []
+    main_phase_idc = np.full(len(eod_waveforms), -1, dtype=int)
+
+    for i, snippet in enumerate(eod_waveforms):
+        snippet = np.asarray(snippet, dtype=float)
+        if len(snippet) > 0:
+            n_edge = min(10, len(snippet))
+            snippet = snippet - np.linspace(np.mean(snippet[:n_edge]), np.mean(snippet[-n_edge:]), len(snippet))
+            phase_idc = [int(idx) for idx in (snippet_p1_idc[i], snippet_p2_idc[i], snippet_p3_idc[i])
+                         if 0 <= idx < len(snippet)]
+            if len(phase_idc) > 0:
+                main_phase_idc[i] = max(phase_idc, key=lambda idx: abs(snippet[idx]))
+        corrected_waveforms.append(snippet)
+
+    return calc_fwhm_width(corrected_waveforms, main_phase_idc, rate, interp_factor)
+
 def detect_monophasic_pulses(data, rate, thresh, min_width_us=300, max_width_us=10000,
                               min_distance_us=2000, pair_search_us=None):
     """
@@ -4071,10 +4115,60 @@ class EventState:
         self.retained_eod_table = None
         self.retained_eod_waveforms = None
         self.retained_audio_start_idx = None
-        self.retained_event_ids = {}        # {merged_event_id: pre-assigned event_counter value}
-        self.retained_part_counts = {}      # {merged_event_id: parts already saved to disk}
-        self.retained_part_counts_snapshot = {}  # copy of retained_part_counts taken at event-id assignment
+        self.retained_row_event_ids = None  # per retained EOD: number of its event if early parts of it were saved (0 = none)
+        self.early_parts = {}               # {event number: early parts saved to disk (n_parts, eods, waveforms, start_time, fname)}
         self.n_prev_retained = 0            # row count of retained_eod_table entering the current file
+
+
+def _event_summary(event_id, event_eods, event_start_time, event_end_time, parameters):
+    """One row of the event summary table for the pulses `event_eods` of an event.
+
+    `event_start_time` / `event_end_time` are the limits of the saved event audio.
+    """
+    return {
+        'event_id': event_id,
+        'eod_start_time': event_eods['timestamp_dt'].min(),
+        'eod_end_time': event_eods['timestamp_dt'].max(),
+        'event_start_time': event_start_time,
+        'event_end_time': event_end_time,
+        'duration_seconds': (event_eods['timestamp_dt'].max() - event_eods['timestamp_dt'].min()).total_seconds(),
+        'n_eods': len(event_eods),
+        'n_channels': event_eods['eod_channel'].nunique(),
+        'channels_used': ','.join(map(str, sorted(event_eods['eod_channel'].unique()))),
+        'mean_ipi_seconds': event_eods['channel_ipi_seconds'].mean(),
+        'ipi_cv': event_eods['channel_ipi_seconds'].std() / event_eods['channel_ipi_seconds'].mean() if event_eods['channel_ipi_seconds'].mean() > 0 else 0,
+        'median_ipi_seconds': event_eods['channel_ipi_seconds'].median(),
+        'mean_amplitude': event_eods['eod_amplitude'].mean(),
+        'max_amplitude': event_eods['eod_amplitude'].max(),
+        **event_amplitude_statistics(event_eods['timestamp_dt'].values.astype('datetime64[ns]').astype(np.int64) / 1e9,
+                                     event_eods['eod_amplitude'].values, k=5, max_ipi=parameters['max_ipi_seconds']),
+        'mean_width_ms': event_eods['eod_width_us'].mean() / 1000 if 'eod_width_us' in event_eods.columns else 0,
+        'n_files': event_eods['filename'].nunique() if 'filename' in event_eods.columns else 1,
+        'file_names': ','.join(event_eods['filename'].unique()) if 'filename' in event_eods.columns else 'unknown',
+        'dead_channels_file': event_eods['dead_channels_file'].iloc[0] if 'dead_channels_file' in event_eods.columns else ''
+    }
+
+
+def _save_early_parts_only(state, parameters, output_path, keep=()):
+    """Write table, waveforms and summary of events that consist only of early parts.
+
+    The audio of the early parts of a long event is saved while the event is still open
+    (process_events, case b). If the event does not continue in the next file (no pulses left,
+    or the rest did not pass the event filters), the pulses of these parts are written here.
+    Events whose number is in `keep` continue and stay in `state.early_parts`.
+    """
+    for event_id in sorted(set(state.early_parts) - set(keep)):
+        early = state.early_parts.pop(event_id)
+        event_eods = pd.concat(early['eods'], ignore_index=True)
+        event_eods['event_start_time'] = event_eods['event_start_time'].min()
+        event_eods['event_end_time'] = event_eods['event_end_time'].max()
+        state.event_summaries.append(_event_summary(
+            event_id, event_eods, early['start_time'],
+            event_eods['event_end_time'].iloc[0] + dt.timedelta(seconds=parameters['margin']), parameters))
+        event_base = os.path.join(output_path, f"{early['fname'][:-4]}_event_{event_id}")
+        save_waveforms(early['waveforms'], event_base + '_waveforms', length=parameters['extraction_window'])
+        event_eods.to_csv(event_base + '_eod_table.csv', index=False)
+        print(f"      Saved event {event_id} from its {early['n_parts']} early part(s) only: {event_base}_eod_table.csv")
 
 
 def process_events(state, parameters, rate, output_path, data, file_start_time, fname,
@@ -4083,6 +4177,13 @@ def process_events(state, parameters, rate, output_path, data, file_start_time, 
 
     Events still open at the end of `data` are kept in `state` for the next file,
     unless this is the last file.
+
+    An event still open at the file end that is longer than 2 x split_duration is written in parts:
+    the audio of its early parts is saved at once (`..._event_N_part_K.wav`) and removed from the
+    retained audio; the pulses of these parts are kept in `state.early_parts` and are written into
+    the one table of the event when it ends. In that table (index - part_audio_start_sample) is the
+    index in the wav of `audio_part`. The pulses of such an event stay one event and are not
+    filtered again in the next file.
 
     Parameters
     ----------
@@ -4131,15 +4232,25 @@ def process_events(state, parameters, rate, output_path, data, file_start_time, 
         print("No channel events created!")
         state.retained_eod_table = None
         state.retained_eod_waveforms = None
-        state.retained_event_ids.clear()
-        state.retained_part_counts.clear()
+        state.retained_row_event_ids = None
         state.n_prev_retained = 0
+        _save_early_parts_only(state, parameters, output_path)
         return
 
     if parameters['pre_merge_filtering']:
         filtered_channel_events = filter_events(channel_events, parameters['min_eods_premerge'], parameters['min_amplitude'],
                                                 min_run_pulses=parameters.get('min_amplitude_run', 1),
                                                 max_ipi_seconds=parameters['max_ipi_seconds'])
+        # Pulses of an event with early parts already saved were accepted in an earlier file and are
+        # not filtered again: the saved parts cut channel events, and a cut piece can fail on its own.
+        if state.retained_row_event_ids is not None:
+            carried_rows = np.flatnonzero(state.retained_row_event_ids > 0)
+            carried_channel_events = channel_events.loc[channel_events['original_index'].isin(carried_rows), 'channel_event_id'].unique()
+            readded = channel_events[channel_events['channel_event_id'].isin(carried_channel_events) &
+                                     ~channel_events['channel_event_id'].isin(filtered_channel_events['channel_event_id'])]
+            if len(readded) > 0:
+                # (an empty filter result has no column types: do not concatenate with it)
+                filtered_channel_events = pd.concat([filtered_channel_events, readded]).sort_index() if len(filtered_channel_events) > 0 else readded.copy()
     else:
         filtered_channel_events = channel_events.copy()
 
@@ -4147,9 +4258,9 @@ def process_events(state, parameters, rate, output_path, data, file_start_time, 
         print("    No channel events remaining after pre-merge filtering!")
         state.retained_eod_table = None
         state.retained_eod_waveforms = None
-        state.retained_event_ids.clear()
-        state.retained_part_counts.clear()
+        state.retained_row_event_ids = None
         state.n_prev_retained = 0
+        _save_early_parts_only(state, parameters, output_path)
         return
 
     if parameters['merge_events']:
@@ -4161,15 +4272,33 @@ def process_events(state, parameters, rate, output_path, data, file_start_time, 
             print("No merged events created!")
             state.retained_eod_table = None
             state.retained_eod_waveforms = None
-            state.retained_event_ids.clear()
-            state.retained_part_counts.clear()
+            state.retained_row_event_ids = None
             state.n_prev_retained = 0
+            _save_early_parts_only(state, parameters, output_path)
             return
     else:
         merged_events = filtered_channel_events.copy()
         merged_events['merged_event_id'] = merged_events['channel_event_id']
         merged_events['event_start_time'] = merged_events['channel_start_time']
         merged_events['event_end_time'] = merged_events['channel_end_time']
+
+    # Events with early parts already saved (case b below) are found again by their retained
+    # pulses, because merged_event_id is renumbered in every file. The retained pulses are the
+    # first rows of the combined table, in the order of state.retained_row_event_ids.
+    continued_event_ids = {}   # {merged_event_id: pre-assigned event number}
+    if state.retained_row_event_ids is not None:
+        for eid in np.unique(state.retained_row_event_ids[state.retained_row_event_ids > 0]):
+            retained_rows = np.flatnonzero(state.retained_row_event_ids == eid)
+            mids = merged_events.loc[merged_events['original_index'].isin(retained_rows), 'merged_event_id'].unique()
+            if len(mids) > 0 and not set(mids) & set(continued_event_ids):
+                # The pulses of one event stay one event, even if the pulses that connected them lie in the saved parts
+                in_event = merged_events['merged_event_id'].isin(mids)
+                merged_events.loc[in_event, 'merged_event_id'] = mids[0]
+                merged_events.loc[in_event, 'event_start_time'] = merged_events.loc[in_event, 'event_start_time'].min()
+                merged_events.loc[in_event, 'event_end_time'] = merged_events.loc[in_event, 'event_end_time'].max()
+                continued_event_ids[mids[0]] = int(eid)
+        state.retained_row_event_ids = None
+    saved_rows = []   # original_index of the pulses of early parts saved in this call
 
     # Flag events that reach the end of the file
     merged_events['reaches_file_end'] = merged_events['event_end_time'] >= file_start_time + dt.timedelta(seconds=len(data)/rate - parameters['max_ipi_seconds'])
@@ -4189,74 +4318,93 @@ def process_events(state, parameters, rate, output_path, data, file_start_time, 
         # Store EOD table rows to skip re-detection of the retained region
         ret_eod_mask = combined_eod_table['midpoint_idx'] >= retain_start_idx
         state.retained_eod_table = combined_eod_table[ret_eod_mask].drop(columns=['original_index'], errors='ignore').copy()
-        state.retained_eod_waveforms = [combined_eod_waveforms[i] for i in state.retained_eod_table.index]
         state.retained_audio_start_idx = retain_start_idx
 
         print(f"    Retaining {len(state.retained_data)} samples ({len(state.retained_data)/rate:.2f}s) starting from {state.retained_data_start_time}")
         print(f"    Retained {len(state.retained_eod_table)} EODs for next iteration")
 
         # ---- Case b: flush early parts of retained events that exceed 2x split_duration ----
+        # The audio of an early part is written now. Its pulses and waveforms are kept in
+        # state.early_parts and are written with the table of the event when the event ends.
         split_duration = parameters.get('split_duration', 0.0)
         if split_duration > 0:
             split_dur_samp = int(split_duration * rate)
+            margin_samp = int(parameters['margin'] * rate)
             earliest_unsaved_samp = None  # within retained_data buffer
             for mid in events_at_end['merged_event_id'].unique():
                 mid_eods = events_at_end[events_at_end['merged_event_id'] == mid]
-                event_start_in_buf = max(0, int(mid_eods['midpoint_idx'].min()) - retain_start_idx)
+                # The event audio starts one margin before the first pulse (as for unsplit events)
+                event_start_in_buf = max(0, int(mid_eods['midpoint_idx'].min()) - retain_start_idx - margin_samp)
                 event_retained_duration = (len(state.retained_data) - event_start_in_buf) / rate
-                if event_retained_duration <= 2 * split_duration:
-                    continue
-                # Pre-assign event_id if not already done
-                if mid not in state.retained_event_ids:
-                    state.event_counter += 1
-                    state.retained_event_ids[mid] = state.event_counter
-                    state.retained_part_counts[mid] = 0
-                n_save = int((len(state.retained_data) - event_start_in_buf) / split_dur_samp) - 1
-                for i in range(n_save):
-                    state.retained_part_counts[mid] += 1
-                    part_buf_start = event_start_in_buf + i * split_dur_samp
-                    part_buf_end   = event_start_in_buf + (i + 1) * split_dur_samp
-                    abs_part_start = retain_start_idx + part_buf_start
-                    abs_part_end   = retain_start_idx + part_buf_end
-                    part_audio = state.retained_data[part_buf_start:part_buf_end]
-                    part_wall_start = state.retained_data_start_time + dt.timedelta(seconds=part_buf_start / rate)
-                    part_eods = mid_eods[
-                        (mid_eods['midpoint_idx'] >= abs_part_start) &
-                        (mid_eods['midpoint_idx'] < abs_part_end)
-                    ].copy()
-                    for col in ['p1_idx', 'p2_idx', 'p3_idx', 'midpoint_idx']:
-                        if col in part_eods.columns:
-                            part_eods[col] = part_eods[col].where(part_eods[col] < 0, part_eods[col] - abs_part_start)
-                    part_num = state.retained_part_counts[mid]
-                    event_num = state.retained_event_ids[mid]
-                    part_audio_file = os.path.join(output_path, f'{fname[:-4]}_event_{event_num}_part_{part_num}.wav')
-                    aio.write_audio(part_audio_file, part_audio, rate)
-                    print(f"      Saved case-b part audio: {part_audio_file}")
-                    if parameters['create_plots'] and len(part_eods) > 0:
-                        create_event_plots(
-                            event_id=event_num,
-                            event_eods=part_eods,
-                            event_data=part_audio,
-                            event_start_time=part_wall_start,
-                            sample_rate=rate,
-                            output_path=output_path,
-                            extraction_method=parameters['extraction_method'],
-                            part_suffix=f'_part_{part_num}'
-                        )
-                # Track unsaved start for buffer trimming
+                n_save = 0
+                if event_retained_duration > 2 * split_duration:
+                    # Pre-assign the event number if not already done in an earlier file
+                    if mid not in continued_event_ids:
+                        state.event_counter += 1
+                        continued_event_ids[mid] = int(state.event_counter)
+                    event_num = continued_event_ids[mid]
+                    early = state.early_parts.setdefault(event_num, {
+                        'n_parts': 0, 'eods': [], 'waveforms': [],
+                        'start_time': state.retained_data_start_time + dt.timedelta(seconds=event_start_in_buf / rate)})
+                    early['fname'] = fname
+                    n_save = int((len(state.retained_data) - event_start_in_buf) / split_dur_samp) - 1
+                    for i in range(n_save):
+                        early['n_parts'] += 1
+                        part_num = early['n_parts']
+                        part_buf_start = event_start_in_buf + i * split_dur_samp
+                        part_buf_end   = event_start_in_buf + (i + 1) * split_dur_samp
+                        abs_part_start = retain_start_idx + part_buf_start
+                        abs_part_end   = retain_start_idx + part_buf_end
+                        part_audio = state.retained_data[part_buf_start:part_buf_end]
+                        part_wall_start = state.retained_data_start_time + dt.timedelta(seconds=part_buf_start / rate)
+                        part_eods = mid_eods[
+                            (mid_eods['midpoint_idx'] >= abs_part_start) &
+                            (mid_eods['midpoint_idx'] < abs_part_end)
+                        ].copy()
+                        saved_rows.extend(part_eods['original_index'].tolist())
+                        early['waveforms'].extend([combined_eod_waveforms[j] for j in part_eods['original_index']])
+                        # Table rows of this part: the indices count from the start of part 1
+                        # (part k starts at (k - 1) x split_dur_samp, as in an event split at its end)
+                        part_offset = (part_num - 1) * split_dur_samp
+                        table_eods = part_eods.copy()
+                        table_eods['event_id'] = event_num
+                        table_eods['original_p1_idx'] = table_eods['p1_idx']
+                        table_eods['original_p2_idx'] = table_eods['p2_idx']
+                        table_eods['original_midpoint_idx'] = table_eods['midpoint_idx']
+                        for col in ['p1_idx', 'p2_idx', 'p3_idx', 'midpoint_idx']:
+                            if col in part_eods.columns:
+                                # negative values (-1 = P2/P3 not set) are not sample indices; leave them
+                                unset = part_eods[col] < 0 if col in ('p2_idx', 'p3_idx') else pd.Series(False, index=part_eods.index)
+                                table_eods[col] = table_eods[col].where(unset, table_eods[col] - abs_part_start + part_offset)
+                                part_eods[col] = part_eods[col].where(part_eods[col] < 0, part_eods[col] - abs_part_start)
+                        table_eods['audio_part'] = part_num
+                        table_eods['part_audio_start_sample'] = part_offset
+                        early['eods'].append(table_eods)
+                        part_audio_file = os.path.join(output_path, f'{fname[:-4]}_event_{event_num}_part_{part_num}.wav')
+                        aio.write_audio(part_audio_file, part_audio, rate)
+                        print(f"      Saved case-b part audio: {part_audio_file}")
+                        if parameters['create_plots'] and len(part_eods) > 0:
+                            create_event_plots(
+                                event_id=event_num,
+                                event_eods=part_eods,
+                                event_data=part_audio,
+                                event_start_time=part_wall_start,
+                                sample_rate=rate,
+                                output_path=output_path,
+                                extraction_method=parameters['extraction_method'],
+                                part_suffix=f'_part_{part_num}'
+                            )
+                # Track unsaved start for buffer trimming (an event without early parts is unsaved from its start)
                 unsaved_buf_start = event_start_in_buf + n_save * split_dur_samp
                 if earliest_unsaved_samp is None or unsaved_buf_start < earliest_unsaved_samp:
                     earliest_unsaved_samp = unsaved_buf_start
-            # Trim retained buffer to discard saved samples
-            if earliest_unsaved_samp is not None and earliest_unsaved_samp > 0:
+            # Trim retained buffer to discard saved samples (only if a part was saved in this call)
+            if len(saved_rows) > 0 and earliest_unsaved_samp > 0:
                 new_retain_abs = retain_start_idx + earliest_unsaved_samp
                 state.retained_data = state.retained_data[earliest_unsaved_samp:].copy()
                 state.retained_data_start_time = state.retained_data_start_time + dt.timedelta(seconds=earliest_unsaved_samp / rate)
                 state.retained_audio_start_idx = new_retain_abs
-                keep_mask = state.retained_eod_table['midpoint_idx'].values >= new_retain_abs
-                kept_positions = np.where(keep_mask)[0]
-                state.retained_eod_table = state.retained_eod_table[keep_mask].copy().reset_index(drop=True)
-                state.retained_eod_waveforms = [state.retained_eod_waveforms[j] for j in kept_positions]
+                state.retained_eod_table = state.retained_eod_table[state.retained_eod_table['midpoint_idx'] >= new_retain_abs]
                 print(f"    Case-b trim: removed {earliest_unsaved_samp} samples, {len(state.retained_eod_table)} EODs remain in buffer")
         # ---- End case b ----
 
@@ -4271,14 +4419,19 @@ def process_events(state, parameters, rate, output_path, data, file_start_time, 
             print(f"    Found {len(events_at_end['merged_event_id'].unique())} event(s) reaching file end (last file - not retaining)")
 
     # Events still pending at the file end are left for the next file (retained_data is set).
-    # Also exclude events whose end time falls inside the retained region to
-    # avoid double-processing them in the next file iteration.
+    # An event that does not reach the file end is final if it starts before the retained region
+    # (its pulses inside the region are taken out of the retained table); one that starts inside
+    # the region is left for the next file, where it is formed again from the retained table.
     # Without retention (no event at the end, or last file) every event is final.
     if state.retained_data is not None:
-        safe_end_mask = (
-            ~merged_events['reaches_file_end'] &
-            (merged_events['event_end_time'] <= retain_start_time)
-        )
+        event_first_idx = merged_events.groupby('merged_event_id')['midpoint_idx'].transform('min')
+        safe_end_mask = ~merged_events['reaches_file_end'] & (event_first_idx < state.retained_audio_start_idx)
+        processed_rows = np.concatenate([merged_events.loc[safe_end_mask, 'original_index'].values, np.array(saved_rows, dtype=int)])
+        state.retained_eod_table = state.retained_eod_table[~state.retained_eod_table.index.isin(processed_rows)]
+        state.retained_eod_waveforms = [combined_eod_waveforms[i] for i in state.retained_eod_table.index]
+        row_merged_id = merged_events.set_index('original_index')['merged_event_id']
+        state.retained_row_event_ids = np.array([continued_event_ids.get(row_merged_id.get(i), 0) for i in state.retained_eod_table.index], dtype=int)
+        state.retained_eod_table = state.retained_eod_table.reset_index(drop=True)
     else:
         safe_end_mask = pd.Series(True, index=merged_events.index)
     events_to_filter = merged_events[safe_end_mask].copy()
@@ -4289,31 +4442,32 @@ def process_events(state, parameters, rate, output_path, data, file_start_time, 
         final_events = filter_events(events_to_filter, parameters['min_eods_postmerge'], parameters['min_amplitude'],
                                      min_run_pulses=parameters.get('min_amplitude_run', 1),
                                      max_ipi_seconds=parameters['max_ipi_seconds'])
+        # The rest of an event with early parts already saved belongs to an accepted event: not filtered again
+        continued_rest = events_to_filter[events_to_filter['merged_event_id'].isin(list(continued_event_ids)) &
+                                          ~events_to_filter['merged_event_id'].isin(final_events['merged_event_id'])]
+        if len(continued_rest) > 0:
+            final_events = pd.concat([final_events, continued_rest]).sort_index() if len(final_events) > 0 else continued_rest.copy()
     else:
         final_events = events_to_filter.copy()
+
+    # Early parts of events that do not continue (no pulses left, or the rest was filtered out)
+    carried_event_ids = set(state.retained_row_event_ids[state.retained_row_event_ids > 0].tolist()) if state.retained_data is not None else set()
+    final_merged_ids = set(final_events['merged_event_id'].unique())
+    _save_early_parts_only(state, parameters, output_path,
+                           keep=carried_event_ids | {eid for mid, eid in continued_event_ids.items() if mid in final_merged_ids})
 
     if len(final_events) == 0:
         print("    No final events to process after filtering!")
         return
 
-    # Reassign sequential event IDs, re-using pre-assigned IDs for retained events
-    continued_merged_ids = {}
-    if state.retained_event_ids:
-        retained_rows = final_events[final_events['original_index'] < state.n_prev_retained]
-        for mid, eid in state.retained_event_ids.items():
-            if mid in retained_rows['merged_event_id'].values:
-                continued_merged_ids[mid] = eid
-
+    # Reassign sequential event IDs, re-using the pre-assigned IDs of events with early parts
     for mid in sorted(final_events['merged_event_id'].unique()):
-        if mid in continued_merged_ids:
-            final_events.loc[final_events['merged_event_id'] == mid, 'event_id'] = continued_merged_ids[mid]
+        if mid in continued_event_ids:
+            final_events.loc[final_events['merged_event_id'] == mid, 'event_id'] = continued_event_ids[mid]
         else:
             state.event_counter += 1
             final_events.loc[final_events['merged_event_id'] == mid, 'event_id'] = int(state.event_counter)
 
-    state.retained_event_ids.clear()
-    state.retained_part_counts_snapshot = state.retained_part_counts.copy()
-    state.retained_part_counts.clear()
     state.n_prev_retained = 0
 
     # Clean up event data
@@ -4325,43 +4479,25 @@ def process_events(state, parameters, rate, output_path, data, file_start_time, 
     for event_id in sorted(final_events['event_id'].unique()):
         event_id = int(event_id)
         event_eods = final_events[final_events['event_id'] == event_id]
+        early = state.early_parts.pop(event_id, None)   # early parts of this event saved in earlier files
 
-        # Calculate summary statistics
-        duration = (event_eods['timestamp_dt'].max() -
-                    event_eods['timestamp_dt'].min()).total_seconds()
-
-        summary = {
-            'event_id': event_id,
-            'eod_start_time': event_eods['timestamp_dt'].min(),
-            'eod_end_time': event_eods['timestamp_dt'].max(),
-            'event_start_time': max(file_start_time, event_eods['event_start_time'].iloc[0] - dt.timedelta(seconds=parameters['margin'])),
-            'event_end_time': event_eods['event_end_time'].iloc[0] + dt.timedelta(seconds=parameters['margin']),
-            'duration_seconds': duration,
-            'n_eods': len(event_eods),
-            'n_channels': event_eods['eod_channel'].nunique(),
-            'channels_used': ','.join(map(str, sorted(event_eods['eod_channel'].unique()))),
-            'mean_ipi_seconds': event_eods['channel_ipi_seconds'].mean(),
-            'ipi_cv': event_eods['channel_ipi_seconds'].std() / event_eods['channel_ipi_seconds'].mean() if event_eods['channel_ipi_seconds'].mean() > 0 else 0,
-            'median_ipi_seconds': event_eods['channel_ipi_seconds'].median(),
-            'mean_amplitude': event_eods['eod_amplitude'].mean(),
-            'max_amplitude': event_eods['eod_amplitude'].max(),
-            **event_amplitude_statistics(event_eods['timestamp_dt'].values.astype('datetime64[ns]').astype(np.int64) / 1e9,
-                                         event_eods['eod_amplitude'].values, k=5, max_ipi=parameters['max_ipi_seconds']),
-            'mean_width_ms': event_eods['eod_width_us'].mean() / 1000 if 'eod_width_us' in event_eods.columns else 0,
-            'n_files': event_eods['filename'].nunique() if 'filename' in event_eods.columns else 1,
-            'file_names': ','.join(event_eods['filename'].unique()) if 'filename' in event_eods.columns else 'unknown',
-            'dead_channels_file': event_eods['dead_channels_file'].iloc[0] if 'dead_channels_file' in event_eods.columns else ''
-        }
+        # Limits of the audio saved now; the summary covers the early parts too
+        event_start_time = max(file_start_time, event_eods['event_start_time'].iloc[0] - dt.timedelta(seconds=parameters['margin']))
+        event_end_time = event_eods['event_end_time'].iloc[0] + dt.timedelta(seconds=parameters['margin'])
+        if early is None:
+            summary = _event_summary(event_id, event_eods, event_start_time, event_end_time, parameters)
+        else:
+            summary = _event_summary(event_id, pd.concat(early['eods'] + [event_eods], ignore_index=True),
+                                     early['start_time'], event_end_time, parameters)
 
         state.event_summaries.append(summary)
         print("      Created event summary")
 
-        event_start_time = summary['event_start_time']
-        event_end_time = summary['event_end_time']
-
         # Save waveforms for this event
         event_eod_indices = event_eods['original_index'].values
         event_eod_waveforms = [combined_eod_waveforms[i] for i in event_eod_indices]
+        if early is not None:
+            event_eod_waveforms = early['waveforms'] + event_eod_waveforms
         if len(event_eod_waveforms) > 0:
             event_waveform_base = os.path.join(output_path, f'{fname[:-4]}_event_{event_id}_waveforms')
             save_waveforms(event_eod_waveforms, event_waveform_base, length=parameters['extraction_window'])
@@ -4375,8 +4511,7 @@ def process_events(state, parameters, rate, output_path, data, file_start_time, 
         event_data = data[event_audio_start_idx:event_audio_end_idx,:]
 
         # Determine split parameters for this event
-        mid_for_event = event_eods['merged_event_id'].iloc[0]
-        start_part = state.retained_part_counts_snapshot.get(mid_for_event, 0) + 1
+        start_part = (early['n_parts'] if early is not None else 0) + 1
         split_duration = parameters.get('split_duration', 0.0)
         split_dur_samp = int(split_duration * rate) if split_duration > 0 else 0
         needs_parts = start_part > 1 or (split_duration > 0 and len(event_data) > split_dur_samp)
@@ -4412,7 +4547,23 @@ def process_events(state, parameters, rate, output_path, data, file_start_time, 
 
         # Save event EOD table (always whole event, regardless of splitting)
         event_output_file = os.path.join(output_path, f'{fname[:-4]}_event_{event_id}_eod_table.csv')
-        event_eods.to_csv(event_output_file, index=False)
+        if early is None:
+            event_eods.to_csv(event_output_file, index=False)
+        else:
+            # The indices count from the start of part 1: shift the pulses of this file behind the early parts
+            table_eods = event_eods.copy()
+            early_offset = early['n_parts'] * split_dur_samp
+            table_eods['p1_idx'] = table_eods['p1_idx'] + early_offset
+            table_eods['midpoint_idx'] = table_eods['midpoint_idx'] + early_offset
+            # negative values (-1 = P2/P3 not set) are not sample indices; leave them
+            table_eods['p2_idx'] = table_eods['p2_idx'].where(table_eods['original_p2_idx'] < 0, table_eods['p2_idx'] + early_offset)
+            if 'p3_idx' in table_eods.columns:
+                table_eods['p3_idx'] = table_eods['p3_idx'].where(table_eods['p3_idx'] < 0, table_eods['p3_idx'] + early_offset)
+            table_eods['part_audio_start_sample'] = table_eods['part_audio_start_sample'] + early_offset
+            table_eods = pd.concat(early['eods'] + [table_eods], ignore_index=True)
+            table_eods['event_start_time'] = table_eods['event_start_time'].min()
+            table_eods['event_end_time'] = table_eods['event_end_time'].max()
+            table_eods.to_csv(event_output_file, index=False)
         print(f"      Saved event EOD table: {event_output_file}")
 
         # Save audio and plots — split into parts if event exceeds split_duration
