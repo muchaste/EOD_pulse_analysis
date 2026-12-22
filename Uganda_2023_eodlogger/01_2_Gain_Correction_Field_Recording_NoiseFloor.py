@@ -4,7 +4,10 @@
 
 Gain calibration using noise-floor RMS after masking fish pulses.
 Scans a decreasing amplitude threshold per channel to find the knee where
-peak count jumps sharply (= noise floor). Masks ±MASK_WIDTH_MS around
+peak count jumps sharply (= noise floor). The thresholds are multiples of the
+robust noise (median absolute deviation) of the channel, not fractions of its
+maximum: a large pulse or transient sets the maximum, and the noise floor then
+falls below the resolution of the scan. Masks ±MASK_WIDTH_MS around
 detected peaks, computes RMS on the clean baseline only.
 
 Authors: Stefan Mucha with Claude Sonnet 4.6
@@ -20,7 +23,9 @@ import gc
 
 WINDOW_SEC = 60
 MASK_WIDTH_MS = 2
-N_THRESHOLDS = 50
+N_THRESHOLDS = 15
+THRESH_MAX_NOISE = 15   # threshold scan from 15 x down to 1 x the robust noise, in steps of 1
+THRESH_MIN_NOISE = 1
 MIN_PEAKS = 100
 KNEE_REL_THRESHOLD = 0.05
 KNEE_MULTIPLIER = 3
@@ -55,7 +60,7 @@ for fidx, fname in enumerate(file_list):
     W = int(rate * MASK_WIDTH_MS // 1000)
     min_peak_distance = int(rate // 500)  # 2 ms minimum spacing between peaks
 
-    thresholds = np.linspace(0.95, 0.001, N_THRESHOLDS)
+    thresholds = np.linspace(THRESH_MAX_NOISE, THRESH_MIN_NOISE, N_THRESHOLDS)
     rms = np.zeros(channels)
 
     knee_thresholds = np.full(channels, np.nan)
@@ -66,8 +71,8 @@ for fidx, fname in enumerate(file_list):
     for i in range(channels):
         channel_raw = data_window[:, i]
         channel_abs = np.abs(channel_raw)
-        max_amp = np.max(channel_abs)
-        channel_norm = channel_abs / max_amp
+        noise_robust = 1.4826 * np.median(np.abs(channel_raw - np.median(channel_raw)))
+        channel_norm = channel_abs / noise_robust
 
         peak_counts = np.zeros(N_THRESHOLDS, dtype=int)
         for t_idx, thresh in enumerate(thresholds):
@@ -90,7 +95,7 @@ for fidx, fname in enumerate(file_list):
             knee_valid[i] = True
 
         if knee_valid[i]:
-            thresh_raw = knee_thresholds[i] * max_amp
+            thresh_raw = knee_thresholds[i] * noise_robust
             peaks, _ = find_peaks(channel_abs, height=thresh_raw, distance=min_peak_distance)
 
             mask = np.ones(len(channel_raw), dtype=bool)
@@ -146,7 +151,7 @@ for fidx, fname in enumerate(file_list):
             else:
                 status = "FALLBACK"
             axes[i].set_title("Ch %d — %s" % (i + 1, status), fontsize=9)
-            axes[i].set_xlabel("Threshold (norm)", fontsize=8)
+            axes[i].set_xlabel("Threshold (x robust noise)", fontsize=8)
             axes[i].set_ylabel("Peak count", fontsize=8)
             axes[i].invert_xaxis()
 
