@@ -29,6 +29,7 @@ from pulse_functions import (
     extract_pulse_snippets,
     detect_monophasic_pulses,
     calc_fwhm_width,
+    calc_main_phase_fwhm,
     filter_waveforms,
     normalize_waveforms
 )
@@ -320,6 +321,10 @@ for n, individual in enumerate(individual_info):
             eod_widths = calc_fwhm_width(
                 eod_snippets, snippet_p1_idc, rate, interp_factor=parameters['interp_factor'])
 
+        # FWHM of the largest phase: width criterion of the filter for bi-/triphasic pulses, as in 02_3
+        # (monophasic pulses are filtered on eod_widths, the FWHM of P1)
+        eod_fwhm = calc_main_phase_fwhm(eod_snippets, snippet_p1_idc, snippet_p2_idc, snippet_p3_idc, rate, interp_factor=parameters['interp_factor'])
+
         # Use basic threshold filtering (the amplitude ratio is meaningless for monophasic pulses: limits not applied)
         keep_indices, filtered_features, filteredout_features = filter_waveforms(
             eod_snippets, eod_widths, amp_ratios, fft_peak_freqs, rate,
@@ -330,6 +335,9 @@ for n, individual in enumerate(individual_info):
             fft_freq_min=parameters_df['peak_fft_freq_min'][0], 
             fft_freq_max=parameters_df['peak_fft_freq_max'][0],
             use_amplitude_ratio=pulse_mode != 'monophasic',
+            eod_fwhm=eod_fwhm if pulse_mode != 'monophasic' else None,
+            fwhm_min=parameters_df['min_fwhm_us'][0],
+            fwhm_max=parameters_df['max_fwhm_us'][0],
             return_features=True, return_filteredout_features=True
         )
 
@@ -349,6 +357,7 @@ for n, individual in enumerate(individual_info):
             'snippet_midpoint_idx': snippet_midpoint_idc,
             'eod_amplitude': eod_amps,
             'eod_width_us': eod_widths,
+            'eod_fwhm_us': eod_fwhm,
             'eod_amplitude_ratio': amp_ratios,
             'pulse_orientation': pulse_orientations,
             'fft_freq_max': fft_peak_freqs,
