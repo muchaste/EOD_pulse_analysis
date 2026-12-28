@@ -31,6 +31,8 @@ FIELD_BIPHASIC_PRESET = {
     'amplitude_ratio_max': 4.0,
     'peak_fft_freq_min': 100,
     'peak_fft_freq_max': 15000,
+    'min_fwhm_us': 15,
+    'max_fwhm_us': 550,
     'extraction_window_length_us': 4000,
     'extraction_window_factor': 10.0,
     'search_window': 10,
@@ -294,7 +296,7 @@ class ParameterConfigGUI:
             self.pulse_entries[key] = entry
         
         # Add vertical separator
-        ttk.Separator(pulse_frame, orient='vertical').grid(row=0, column=2, rowspan=15, sticky='ns', padx=10)
+        ttk.Separator(pulse_frame, orient='vertical').grid(row=0, column=2, rowspan=17, sticky='ns', padx=10)
         
         # Right column
         
@@ -304,6 +306,8 @@ class ParameterConfigGUI:
             ('amplitude_ratio_max', 'Max Amplitude Ratio:', 4.0, float),
             ('peak_fft_freq_min', 'Min FFT Peak Frequency (Hz):', 100, float),
             ('peak_fft_freq_max', 'Max FFT Peak Frequency (Hz):', 15000, float),
+            ('min_fwhm_us', 'Min Largest-Phase FWHM (μs, bi-/triphasic):', 15, float),
+            ('max_fwhm_us', 'Max Largest-Phase FWHM (μs, bi-/triphasic):', 550, float),
             ('extraction_window_length_us', 'Waveform Window Length (μs):', 4000, float),
             ('extraction_window_factor', 'Waveform Window Factor:', 10.0, float),
             ('search_window', 'Search Window (samples):', 10, int)
@@ -511,13 +515,14 @@ class ParameterConfigGUI:
 
     def update_detection_field_states(self):
         """Envelope detection uses its own high-pass and ignores the band-pass; per-channel detection ignores the envelope_* fields.
-        The amplitude ratio limits are not applied for monophasic pulses / envelope detection (the ratio is meaningless there)."""
+        The amplitude ratio limits and the FWHM limits of the largest phase are not applied for monophasic pulses / envelope
+        detection (the ratio is meaningless there; the width limits act on the FWHM of P1)."""
         envelope = self.param_vars['detection_method'].get() == 'envelope'
         if envelope:
             self.param_vars['enable_bandpass_filter'].set(False)
         self.bandpass_check.config(state='disabled' if envelope else 'normal')
         ratio_unused = envelope or self.param_vars['pulse_mode'].get() == 'monophasic'
-        for key in ('amplitude_ratio_min', 'amplitude_ratio_max'):
+        for key in ('amplitude_ratio_min', 'amplitude_ratio_max', 'min_fwhm_us', 'max_fwhm_us'):
             self.pulse_entries[key].config(state='disabled' if ratio_unused else 'normal')
         for key, entry in self.pulse_entries.items():
             if key.startswith('bandpass_'):
@@ -691,6 +696,8 @@ class ParameterConfigGUI:
                 errors.append("Detection threshold must be positive")
             if self.param_vars['min_width_us'].get() >= self.param_vars['max_width_us'].get():
                 errors.append("Min pulse width must be less than max pulse width")
+            if self.param_vars['min_fwhm_us'].get() >= self.param_vars['max_fwhm_us'].get():
+                errors.append("Min FWHM must be less than max FWHM")
             
             if self.param_vars['enable_bandpass_filter'].get():
                 if self.param_vars['bandpass_low_cutoff'].get() >= self.param_vars['bandpass_high_cutoff'].get():
