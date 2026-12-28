@@ -2462,7 +2462,8 @@ def filter_waveforms(eod_waveforms, eod_widths, amplitude_ratios, fft_peak_freqs
                      fft_freq_min=1000, fft_freq_max=10000,
                      interp_factor=1, return_features=False,
                      return_filteredout_features=False,
-                     return_params=False, use_amplitude_ratio=True):
+                     return_params=False, use_amplitude_ratio=True,
+                     eod_fwhm=None, fwhm_min=None, fwhm_max=None):
     """
     Filter variable-length waveforms based on duration, amplitude ratio, and FFT frequency.
     Updated to work with extract_pulse_snippets output format.
@@ -2502,6 +2503,12 @@ def filter_waveforms(eod_waveforms, eod_widths, amplitude_ratios, fft_peak_freqs
     use_amplitude_ratio : bool, optional
         If False, the amplitude ratio limits (pp_r_min, pp_r_max) are not applied (default True).
         Used for monophasic pulses, where the ratio is meaningless.
+    eod_fwhm : 1-D array, optional
+        FWHM of the largest phase in microseconds (calc_main_phase_fwhm). If given, the width
+        criterion is fwhm_min <= eod_fwhm <= fwhm_max instead of dur_min <= eod_widths <= dur_max
+        (the peak-trough distance of bi-/triphasic pulses is already limited by the detection).
+    fwhm_min, fwhm_max : float, optional
+        Limits of eod_fwhm in microseconds (needed if eod_fwhm is given).
 
     Returns
     -------
@@ -2520,9 +2527,13 @@ def filter_waveforms(eod_waveforms, eod_widths, amplitude_ratios, fft_peak_freqs
     # Use the pre-calculated FFT peak frequencies
     fft_freqs = fft_peak_freqs.copy()
 
-    # Apply filters
+    # Apply filters (width criterion: FWHM of the largest phase if given, else eod_width)
+    if eod_fwhm is not None:
+        width_mask = (eod_fwhm >= fwhm_min) & (eod_fwhm <= fwhm_max)
+    else:
+        width_mask = (wf_durs >= dur_min) & (wf_durs <= dur_max)
     keep_mask = (
-        (wf_durs >= dur_min) & (wf_durs <= dur_max) &
+        width_mask &
         (fft_freqs >= fft_freq_min) & (fft_freqs <= fft_freq_max)
     )
     if use_amplitude_ratio:
@@ -2574,7 +2585,8 @@ def filter_waveforms_with_classifier(eod_waveforms, eod_widths, amplitude_ratios
                                     use_basic_filtering=True,
                                     interp_factor=1, return_features=False,
                                     return_filteredout_features=False,
-                                    return_params=False, use_amplitude_ratio=True):
+                                    return_params=False, use_amplitude_ratio=True,
+                                    eod_fwhm=None, fwhm_min=None, fwhm_max=None):
     """
     Enhanced waveform filtering using trained Random Forest classifier for fish vs noise discrimination.
     
@@ -2624,6 +2636,13 @@ def filter_waveforms_with_classifier(eod_waveforms, eod_widths, amplitude_ratios
     use_amplitude_ratio : bool, optional
         If False, the amplitude ratio limits (pp_r_min, pp_r_max) are not applied in the basic
         filtering stage (default True). Used for monophasic pulses, where the ratio is meaningless.
+    eod_fwhm : 1-D array, optional
+        FWHM of the largest phase in microseconds (calc_main_phase_fwhm). If given, the width
+        criterion of the basic filtering stage is fwhm_min <= eod_fwhm <= fwhm_max instead of dur_min <= eod_widths <= dur_max
+        (the peak-trough distance of bi-/triphasic pulses is already limited by the detection).
+        The classifier features still use eod_widths.
+    fwhm_min, fwhm_max : float, optional
+        Limits of eod_fwhm in microseconds (needed if eod_fwhm is given).
 
     Returns
     -------
@@ -2659,8 +2678,12 @@ def filter_waveforms_with_classifier(eod_waveforms, eod_widths, amplitude_ratios
 
     # Stage 1: Basic threshold filtering (if enabled)
     if use_basic_filtering:
+        if eod_fwhm is not None:
+            width_mask = (eod_fwhm >= fwhm_min) & (eod_fwhm <= fwhm_max)
+        else:
+            width_mask = (wf_durs >= dur_min) & (wf_durs <= dur_max)
         basic_mask = (
-            (wf_durs >= dur_min) & (wf_durs <= dur_max) &
+            width_mask &
             (fft_freqs >= fft_freq_min) & (fft_freqs <= fft_freq_max)
         )
         if use_amplitude_ratio:
