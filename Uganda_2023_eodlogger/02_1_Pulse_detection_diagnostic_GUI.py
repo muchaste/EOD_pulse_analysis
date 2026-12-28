@@ -32,6 +32,7 @@ from pulse_functions import (extract_pulse_snippets,
                              unify_across_channels,
                              normalize_waveforms,
                              calc_fwhm_width,
+                             calc_main_phase_fwhm,
                              detect_monophasic_pulses,
                              detect_pulses_envelope,
                              extract_pulse_snippets_p1)
@@ -53,6 +54,8 @@ BIPHASIC_PRESET = {
     'save_filtered_out': False,
     'peak_fft_freq_min': 50,
     'peak_fft_freq_max': 13000,
+    'min_fwhm_us': 15,
+    'max_fwhm_us': 550,
     'extraction_method': 'differential',
     'detection_method': 'per_channel',
     'location_method': 'auto',
@@ -85,6 +88,8 @@ MONOPHASIC_PRESET = {
     'save_filtered_out': False,
     'peak_fft_freq_min': 40,
     'peak_fft_freq_max': 3000,
+    'min_fwhm_us': 15,
+    'max_fwhm_us': 550,
     'extraction_method': 'single_channel',
     'detection_method': 'envelope',
     'location_method': 'auto',
@@ -1219,10 +1224,11 @@ class PulseDiagnosticTool:
         self.update_ratio_field_states()
 
     def update_ratio_field_states(self):
-        """Disable the amplitude-ratio limits when they are not applied (monophasic pulse mode or envelope detection)."""
+        """Disable the amplitude-ratio limits and the FWHM limits of the largest phase when they are not applied
+        (monophasic pulse mode or envelope detection)."""
         ratio_unused = (self.pulse_mode_var.get() == 'monophasic'
                         or self.detection_method_var.get() == 'envelope')
-        for key in ('amplitude_ratio_min', 'amplitude_ratio_max'):
+        for key in ('amplitude_ratio_min', 'amplitude_ratio_max', 'min_fwhm_us', 'max_fwhm_us'):
             if key in self.param_entries:
                 self.param_entries[key].config(state=tk.DISABLED if ratio_unused else tk.NORMAL)
 
@@ -1491,6 +1497,10 @@ class PulseDiagnosticTool:
                     eod_widths = calc_fwhm_width(
                         eod_waveforms, snippet_p1_idc, rate, interp_factor=self.parameters['interp_factor'])
 
+                # FWHM of the largest phase: width criterion of the filter for bi-/triphasic pulses, as in 02_3
+                eod_fwhm = calc_main_phase_fwhm(
+                    eod_waveforms, snippet_p1_idc, snippet_p2_idc, snippet_p3_idc, rate, interp_factor=self.parameters['interp_factor'])
+
                 # Filter clipped and low-quality pulses
                 clip_thresh = self.clip_threshold.get()
                 top_pct = self.top_percent.get()
@@ -1515,6 +1525,7 @@ class PulseDiagnosticTool:
                 eod_waveforms = [eod_waveforms[i] for i in non_clipped_indices]
                 eod_amps = eod_amps[non_clipped_indices]
                 eod_widths = eod_widths[non_clipped_indices]
+                eod_fwhm = eod_fwhm[non_clipped_indices]
                 eod_chan = eod_chan[non_clipped_indices]
                 is_differential = is_differential[non_clipped_indices]
                 amplitude_ratios = amplitude_ratios[non_clipped_indices]
@@ -1534,6 +1545,7 @@ class PulseDiagnosticTool:
                 eod_waveforms = [eod_waveforms[i] for i in top_indices]
                 eod_amps = eod_amps[top_indices]
                 eod_widths = eod_widths[top_indices]
+                eod_fwhm = eod_fwhm[top_indices]
                 eod_chan = eod_chan[top_indices]
                 is_differential = is_differential[top_indices]
                 amplitude_ratios = amplitude_ratios[top_indices]
@@ -1568,7 +1580,10 @@ class PulseDiagnosticTool:
                         fft_freq_max=self.parameters['peak_fft_freq_max'],
                         fish_probability_threshold=self.fish_probability_threshold.get(),
                         use_basic_filtering=True,
-                        use_amplitude_ratio=use_amplitude_ratio
+                        use_amplitude_ratio=use_amplitude_ratio,
+                        eod_fwhm=eod_fwhm if use_amplitude_ratio else None,
+                        fwhm_min=self.parameters['min_fwhm_us'],
+                        fwhm_max=self.parameters['max_fwhm_us']
                     )
                 else:
                     # Use basic threshold filtering
@@ -1580,7 +1595,10 @@ class PulseDiagnosticTool:
                         pp_r_max=self.parameters['amplitude_ratio_max'],
                         fft_freq_min=self.parameters['peak_fft_freq_min'], 
                         fft_freq_max=self.parameters['peak_fft_freq_max'],
-                        use_amplitude_ratio=use_amplitude_ratio
+                        use_amplitude_ratio=use_amplitude_ratio,
+                        eod_fwhm=eod_fwhm if use_amplitude_ratio else None,
+                        fwhm_min=self.parameters['min_fwhm_us'],
+                        fwhm_max=self.parameters['max_fwhm_us']
                     )
                 
                 # Ensure indices are 1D arrays (flatten in case they're not)
