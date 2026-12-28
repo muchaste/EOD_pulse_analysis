@@ -5,9 +5,9 @@
 Scores a tracker output against the manual ground truth (03_4_Compile_ground_truth.py).
 
 For every included ground-truth event the tracked pulses of the same session and time span are loaded from
-data_root/<session>/<track_subfolder>/*_tracked.csv and matched one-to-one to the ground-truth pulses by channel
-and time (match_tolerance_s; the amplitude decides between pulses at the same time), not by event number, so
-re-extracted or re-tracked data can be scored against the
+data_root/<session>/<track_subfolder>/*_tracked.csv and matched one-to-one to the ground-truth pulses by time
+(match_tolerance_s, on any channel; the same channel and a similar amplitude decide between pulses at the same
+time), not by event number or channel, so re-extracted or re-tracked data can be scored against the
 same ground truth. A predicted fish is (tracked event, fish_id). Only 'valid' ground-truth pulses are scored;
 unassigned, minor-fish and invalid pulses are ignored, except for the predicted fish count, which counts
 every predicted fish that holds a pulse of the event. A valid pulse without a tracked pulse (lost in a
@@ -48,8 +48,9 @@ run_label = 'baseline_04_1'                          # name of the scored tracke
 output_folder = os.path.join(r'D:\Uganda_ground_truth\scores', run_label)
 splits_to_score = ['dev']                            # 'test' only for the final evaluation
 
-match_tolerance_s = 0.001        # a tracked pulse on the same channel within this time is the same pulse
-amplitude_tiebreak_s = 1e-4      # one log unit of amplitude difference weighs like this time difference (pulses at the same time)
+match_tolerance_s = 0.001        # a tracked pulse within this time is the same pulse
+channel_tiebreak_s = 2e-4        # a different channel weighs like this time difference (two fish pulsing at the same time)
+amplitude_tiebreak_s = 1e-4      # one log unit of amplitude difference weighs like this time difference
 fragment_min_share = 0.05        # a predicted fish counts as a fragment of a true fish from this share of its pulses
 mixed_min_share = 0.05
 mixed_min_pulses = 15
@@ -107,34 +108,35 @@ for _, ev in gt_events.iterrows():
         part['pred'] = np.where(part['fish_id'] >= 0, event_id * 1000 + part['fish_id'], -1)   # predicted fish = (tracked event, fish_id)
         tracked_parts.append(part)
 
-    # match the ground-truth pulses one-to-one to tracked pulses on the same channel within the tolerance;
-    # pairs are taken in order of time difference, the amplitude decides between pulses at (nearly) the same time
+    # match the ground-truth pulses one-to-one to tracked pulses within the time tolerance, on any channel
+    # (a re-extraction can assign a pulse to another electrode pair); pairs are taken in order of time difference,
+    # the same channel and a similar amplitude decide between pulses at (nearly) the same time
     matched = np.zeros(len(gt), dtype=bool)
     pred = np.full(len(gt), -1, dtype=np.int64)
+    same_channel = np.zeros(len(gt), dtype=bool)
     if len(tracked_parts) > 0:
         tracked = pd.concat(tracked_parts, ignore_index=True)
         tracked['t_unix'] = pd.to_datetime(tracked['timestamp']).values.astype('datetime64[ns]').astype(np.int64) / 1e9
+        tracked = tracked.sort_values('t_unix')
+        tr_t = tracked['t_unix'].values
+        tr_ch = tracked['eod_channel'].values
+        tr_amp = tracked['eod_amplitude'].values
+        tr_pred = tracked['pred'].values
         gt_amp = gt['eod_amplitude'].values
-        for channel in np.unique(gt_ch):
-            tracked_ch = tracked[tracked['eod_channel'] == channel].sort_values('t_unix')
-            if len(tracked_ch) == 0:
+        first = np.searchsorted(tr_t, gt_t - match_tolerance_s, side='left')
+        last = np.searchsorted(tr_t, gt_t + match_tolerance_s, side='right')
+        pair_gt = np.repeat(np.arange(len(gt)), last - first)
+        pair_tr = np.concatenate([np.arange(a, b) for a, b in zip(first, last)]) if len(pair_gt) > 0 else np.array([], dtype=int)
+        cost = (np.abs(tr_t[pair_tr] - gt_t[pair_gt]) + channel_tiebreak_s * (tr_ch[pair_tr] != gt_ch[pair_gt])
+                + amplitude_tiebreak_s * np.abs(np.log(tr_amp[pair_tr] / gt_amp[pair_gt])))
+        tracked_used = np.zeros(len(tr_t), dtype=bool)
+        for k in np.argsort(cost, kind='stable'):
+            if matched[pair_gt[k]] or tracked_used[pair_tr[k]]:
                 continue
-            tr_t = tracked_ch['t_unix'].values
-            tr_amp = tracked_ch['eod_amplitude'].values
-            tr_pred = tracked_ch['pred'].values
-            idx_gt = np.where(gt_ch == channel)[0]
-            first = np.searchsorted(tr_t, gt_t[idx_gt] - match_tolerance_s, side='left')
-            last = np.searchsorted(tr_t, gt_t[idx_gt] + match_tolerance_s, side='right')
-            pair_gt = np.repeat(idx_gt, last - first)
-            pair_tr = np.concatenate([np.arange(a, b) for a, b in zip(first, last)]) if len(pair_gt) > 0 else np.array([], dtype=int)
-            cost = np.abs(tr_t[pair_tr] - gt_t[pair_gt]) + amplitude_tiebreak_s * np.abs(np.log(tr_amp[pair_tr] / gt_amp[pair_gt]))
-            tracked_used = np.zeros(len(tr_t), dtype=bool)
-            for k in np.argsort(cost, kind='stable'):
-                if matched[pair_gt[k]] or tracked_used[pair_tr[k]]:
-                    continue
-                matched[pair_gt[k]] = True
-                tracked_used[pair_tr[k]] = True
-                pred[pair_gt[k]] = tr_pred[pair_tr[k]]
+            matched[pair_gt[k]] = True
+            tracked_used[pair_tr[k]] = True
+            pred[pair_gt[k]] = tr_pred[pair_tr[k]]
+            same_channel[pair_gt[k]] = tr_ch[pair_tr[k]] == gt_ch[pair_gt[k]]
 
     n_true = int(ev['fish_count_annotated'])
     n_pred = len(set(pred[pred >= 0]))                 # every predicted fish that holds a pulse of the event
@@ -172,7 +174,7 @@ for _, ev in gt_events.iterrows():
     row = {
         'system': ev['system'], 'session': ev['session'], 'session_dir': session_dir, 'dataset_split': ev['split'], 'stratum': ev['stratum'],
         'base_stem': ev['base_stem'], 'n_fish_annotated': n_true, 'n_fish_predicted': n_pred, 'count_correct': n_pred == n_true,
-        'n_valid_pulses': n_valid, 'match_rate': float(matched[valid].mean()), 'assigned_rate': n_assigned / n_valid,
+        'n_valid_pulses': n_valid, 'match_rate': float(matched[valid].mean()), 'same_channel_rate': float(same_channel[valid].mean()), 'assigned_rate': n_assigned / n_valid,
         'purity': purity, 'completeness': completeness, 'idf1': idf1, 'ari': ari,
         'max_fragments': max_fragments, 'split': max_fragments >= 2, 'mixed': mixed,
         'pulse_accuracy': float(correct[valid].mean()), 'n_correct_pulses': int(correct[valid].sum()),
@@ -207,6 +209,7 @@ for grouping in ['all', 'system', 'fish_class', 'stratum']:
             'pulse_accuracy': g['n_correct_pulses'].sum() / g['n_valid_pulses'].sum(),
             'assigned_rate': (g['assigned_rate'] * g['n_valid_pulses']).sum() / g['n_valid_pulses'].sum(),
             'match_rate': (g['match_rate'] * g['n_valid_pulses']).sum() / g['n_valid_pulses'].sum(),
+            'same_channel_rate': (g['same_channel_rate'] * g['n_valid_pulses']).sum() / g['n_valid_pulses'].sum(),
         })
 summary = pd.DataFrame(summary_parts)
 summary.to_csv(os.path.join(output_folder, 'scores_summary.csv'), index=False)
@@ -225,13 +228,13 @@ tier_summary.to_csv(os.path.join(output_folder, 'scores_amplitude_tiers.csv'), i
 
 with open(os.path.join(output_folder, 'run_info.json'), 'w') as f:
     json.dump({'run_label': run_label, 'data_root': data_root, 'track_subfolder': track_subfolder, 'ground_truth_folder': ground_truth_folder,
-               'splits_to_score': splits_to_score, 'match_tolerance_s': match_tolerance_s, 'amplitude_tiebreak_s': amplitude_tiebreak_s, 'fragment_min_share': fragment_min_share,
+               'splits_to_score': splits_to_score, 'match_tolerance_s': match_tolerance_s, 'channel_tiebreak_s': channel_tiebreak_s, 'amplitude_tiebreak_s': amplitude_tiebreak_s, 'fragment_min_share': fragment_min_share,
                'mixed_min_share': mixed_min_share, 'mixed_min_pulses': mixed_min_pulses, 'perfect_idf1': perfect_idf1,
                'amplitude_tier_edges': [str(e) for e in amplitude_tier_edges], 'n_events': len(scores), 'date': dt.datetime.now().isoformat()}, f, indent=2)
 
 pd.set_option('display.width', 250)
 print(f"\nrun '{run_label}' ({track_subfolder}): {len(scores)} events, {int(scores['n_valid_pulses'].sum())} valid pulses, "
-      f"pulses matched {summary.loc[0, 'match_rate']:.4f}")
+      f"pulses matched {summary.loc[0, 'match_rate']:.4f} (on the same channel {summary.loc[0, 'same_channel_rate']:.4f})")
 columns = ['group', 'n_events', 'count_accuracy', 'perfect', 'split', 'mixed', 'idf1_mean', 'purity_mean', 'completeness_mean', 'pulse_accuracy', 'assigned_rate']
 for grouping in ['all', 'system', 'fish_class', 'stratum']:
     print(f"\nby {grouping}:")
