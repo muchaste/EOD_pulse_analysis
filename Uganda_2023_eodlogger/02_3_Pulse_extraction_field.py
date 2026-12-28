@@ -39,6 +39,7 @@ from pulse_functions import (
     flush_pending_events,
     process_events,
     calc_fwhm_width,
+    calc_main_phase_fwhm,
     detect_monophasic_pulses,
     detect_pulses_envelope,
     extract_pulse_snippets_p1
@@ -486,6 +487,15 @@ for n, filepath in enumerate(file_set['filename']):
             eod_widths = calc_fwhm_width(
                 eod_snippets, snippet_p1_idc, rate, interp_factor=parameters['interp_factor'])
 
+        # FWHM of the largest phase: width criterion of the filter for bi-/triphasic pulses (their
+        # peak-trough distance is already limited by the detection). Monophasic pulses are filtered
+        # on eod_widths, which is the FWHM of P1 there.
+        candidate_fwhm = calc_main_phase_fwhm(eod_snippets, snippet_p1_idc, snippet_p2_idc, snippet_p3_idc, rate, interp_factor=parameters['interp_factor'])
+        if parameters.get('pulse_mode', 'biphasic') == 'monophasic' or use_envelope_detection:
+            filter_fwhm = None
+        else:
+            filter_fwhm = candidate_fwhm
+
         # Filter first — eliminates noise before the O(n·k) dedup walk
         if use_ml_filtering and loaded_classifier is not None and loaded_scaler is not None:
             keep_indices, filtered_features, filteredout_features = filter_waveforms_with_classifier(
@@ -501,6 +511,7 @@ for n, filepath in enumerate(file_set['filename']):
                 fish_probability_threshold=fish_probability_threshold,
                 use_basic_filtering=True,
                 use_amplitude_ratio=use_amplitude_ratio,
+                eod_fwhm=filter_fwhm, fwhm_min=parameters['min_fwhm_us'], fwhm_max=parameters['max_fwhm_us'],
                 return_features=True,
                 return_filteredout_features=True
             )
@@ -514,6 +525,7 @@ for n, filepath in enumerate(file_set['filename']):
                 fft_freq_min=parameters['peak_fft_freq_min'],
                 fft_freq_max=parameters['peak_fft_freq_max'],
                 use_amplitude_ratio=use_amplitude_ratio,
+                eod_fwhm=filter_fwhm, fwhm_min=parameters['min_fwhm_us'], fwhm_max=parameters['max_fwhm_us'],
                 return_features=True, return_filteredout_features=True
             )
 
@@ -547,6 +559,7 @@ for n, filepath in enumerate(file_set['filename']):
             'wf_length': wf_lengths,
             'eod_amplitude': eod_amps,
             'eod_width_us': eod_widths,
+            'eod_fwhm_us': candidate_fwhm,
             'eod_amplitude_ratio': amp_ratios,
             'pulse_orientation': pulse_orientations,
             'fft_freq_max': fft_peak_freqs,
@@ -557,7 +570,7 @@ for n, filepath in enumerate(file_set['filename']):
         if p1_amplitudes is not None:
             pre_filter_table['p1_amplitude'] = p1_amplitudes
         filteredout_eod_table = pre_filter_table.iloc[filtered_out_indices].copy().reset_index(drop=True)
-        del pre_filter_table
+        del pre_filter_table, candidate_fwhm, filter_fwhm
 
         # Subset all arrays to the kept pulses, then run dedup on the reduced set
         eod_snippets = [eod_snippets[i] for i in keep_indices]
@@ -621,6 +634,7 @@ for n, filepath in enumerate(file_set['filename']):
             'wf_length': wf_lengths,
             'eod_amplitude': eod_amps,
             'eod_width_us': eod_widths,
+            'eod_fwhm_us': calc_main_phase_fwhm(eod_snippets, snippet_p1_idc, snippet_p2_idc, snippet_p3_idc, rate, interp_factor=parameters['interp_factor']),
             'eod_amplitude_ratio': amp_ratios,
             'pulse_orientation': pulse_orientations,
             'fft_freq_max': fft_peak_freqs,
