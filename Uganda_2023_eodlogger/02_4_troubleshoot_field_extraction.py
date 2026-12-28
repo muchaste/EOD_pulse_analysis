@@ -32,6 +32,7 @@ from pulse_functions import (
     filter_waveforms_with_classifier,
     detect_monophasic_pulses,
     calc_fwhm_width,
+    calc_main_phase_fwhm,
     detect_pulses_envelope,
     extract_pulse_snippets_p1,
 )
@@ -84,6 +85,8 @@ parameters.setdefault("envelope_shadow_fraction", 0.4)
 parameters.setdefault("envelope_highpass_hz", 8.0)
 parameters.setdefault("envelope_biphasic_merge_us", 2000.0)
 parameters.setdefault("triphasic_search", True)
+parameters.setdefault("min_fwhm_us", 15.0)    # configs saved before the FWHM limits of the filter existed
+parameters.setdefault("max_fwhm_us", 550.0)
 
 use_ml_filtering = False
 classifier_path = ""
@@ -334,6 +337,11 @@ print(f"  is_differential: -1={np.sum(is_differential==-1)}  0={np.sum(is_differ
 if pulse_mode_override == "monophasic" and not use_envelope_detection:
     eod_widths = calc_fwhm_width(eod_snippets, snippet_p1_idc, rate, interp_factor=int(parameters["interp_factor"]))
 
+# Width criterion of the filter: FWHM of the largest phase for bi-/triphasic pulses - same as 02_3
+filter_fwhm = None
+if pulse_mode_override != "monophasic" and not use_envelope_detection:
+    filter_fwhm = calc_main_phase_fwhm(eod_snippets, snippet_p1_idc, snippet_p2_idc, snippet_p3_idc, rate, interp_factor=int(parameters["interp_factor"]))
+
 #%% -- FILTER + DEDUP --------------------------------------------------------
 
 if use_ml_filtering and loaded_classifier is not None and loaded_scaler is not None:
@@ -345,6 +353,7 @@ if use_ml_filtering and loaded_classifier is not None and loaded_scaler is not N
         fft_freq_min=parameters["peak_fft_freq_min"], fft_freq_max=parameters["peak_fft_freq_max"],
         fish_probability_threshold=fish_probability_threshold,
         use_basic_filtering=True, use_amplitude_ratio=use_amplitude_ratio,
+        eod_fwhm=filter_fwhm, fwhm_min=parameters["min_fwhm_us"], fwhm_max=parameters["max_fwhm_us"],
         return_features=True, return_filteredout_features=True
     )
 else:
@@ -354,6 +363,7 @@ else:
         pp_r_min=parameters["amplitude_ratio_min"], pp_r_max=parameters["amplitude_ratio_max"],
         fft_freq_min=parameters["peak_fft_freq_min"], fft_freq_max=parameters["peak_fft_freq_max"],
         use_amplitude_ratio=use_amplitude_ratio,
+        eod_fwhm=filter_fwhm, fwhm_min=parameters["min_fwhm_us"], fwhm_max=parameters["max_fwhm_us"],
         return_features=True, return_filteredout_features=True
     )
 
