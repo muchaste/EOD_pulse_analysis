@@ -47,6 +47,7 @@ from pulse_functions import (
     bandpass_filter,
     unify_across_channels,
     extract_pulse_snippets,
+    calc_main_phase_fwhm,
     remove_duplicates,
     filter_waveforms,
     filter_waveforms_with_classifier,
@@ -60,10 +61,6 @@ from pulse_functions import (
 
 # Parameter overrides applied on top of the source folder's config.cfg (empty dict = same parameters)
 parameter_overrides = {
-    'thresh': 0.01,
-    'min_amplitude': 0.02,
-    'min_amplitude_run': 5,
-    'max_merge_gap_seconds': 3.0,
 }
 margin_tolerance_s = 0.002   # pulses this far outside eod_start_time..eod_end_time are still kept
 min_source_match_fraction = 0.5   # merged events in the window with fewer source matches (1 ms) were separate events in the source run: dropped
@@ -106,6 +103,8 @@ parameters.setdefault("triphasic_search", True)
 parameters.setdefault("ignore_channel", False)
 parameters.setdefault("min_amplitude_run", 1)   # configs without the key use the old maximum rule
 parameters.setdefault("split_duration", 0.0)
+parameters.setdefault("min_fwhm_us", 15.0)    # configs saved before the FWHM limits of the filter existed
+parameters.setdefault("max_fwhm_us", 550.0)
 parameters.update(parameter_overrides)
 
 if parameters['detection_method'] != 'per_channel' or parameters['source'] != 'multich_linear':
@@ -135,6 +134,8 @@ with open(os.path.join(output_path, 'reextraction_info.json'), 'w') as f:
                'parameter_overrides': parameter_overrides, 'margin_tolerance_s': margin_tolerance_s}, f, indent=2)
 config.set('Paths', 'input_path', input_path)
 config.set('Paths', 'output_path', output_path)
+for key in ['min_fwhm_us', 'max_fwhm_us']:
+    config.set('Parameters', key, str(parameters[key]))
 for key, value in parameter_overrides.items():
     config.set('Parameters', key, str(value))
 with open(os.path.join(output_path, 'config.cfg'), 'w') as f:
@@ -250,6 +251,11 @@ for _, event_row in source_summaries.iterrows():
         print("  no snippets extracted")
         continue
 
+    # Width criterion of the filter: FWHM of the largest phase (bi-/triphasic pulses), as in 02_3
+    filter_fwhm = None
+    if parameters['pulse_mode'] != 'monophasic':
+        filter_fwhm = calc_main_phase_fwhm(eod_snippets, snippet_p1_idc, snippet_p2_idc, snippet_p3_idc, rate, interp_factor=parameters['interp_factor'])
+
     if use_ml_filtering and loaded_classifier is not None:
         keep_indices = filter_waveforms_with_classifier(
             eod_snippets, eod_widths, amp_ratios, fft_peak_freqs, rate,
@@ -258,14 +264,16 @@ for _, event_row in source_summaries.iterrows():
             pp_r_min=parameters['amplitude_ratio_min'], pp_r_max=parameters['amplitude_ratio_max'],
             fft_freq_min=parameters['peak_fft_freq_min'], fft_freq_max=parameters['peak_fft_freq_max'],
             fish_probability_threshold=fish_probability_threshold,
-            use_basic_filtering=True, use_amplitude_ratio=use_amplitude_ratio)[0]
+            use_basic_filtering=True, use_amplitude_ratio=use_amplitude_ratio,
+            eod_fwhm=filter_fwhm, fwhm_min=parameters['min_fwhm_us'], fwhm_max=parameters['max_fwhm_us'])[0]
     else:
         keep_indices = filter_waveforms(
             eod_snippets, eod_widths, amp_ratios, fft_peak_freqs, rate,
             dur_min=parameters['min_width_us'], dur_max=parameters['max_width_us'],
             pp_r_min=parameters['amplitude_ratio_min'], pp_r_max=parameters['amplitude_ratio_max'],
             fft_freq_min=parameters['peak_fft_freq_min'], fft_freq_max=parameters['peak_fft_freq_max'],
-            use_amplitude_ratio=use_amplitude_ratio)[0]
+            use_amplitude_ratio=use_amplitude_ratio,
+            eod_fwhm=filter_fwhm, fwhm_min=parameters['min_fwhm_us'], fwhm_max=parameters['max_fwhm_us'])[0]
     print(f"  filter_waveforms: {len(eod_snippets)} -> {len(keep_indices)}")
     if len(keep_indices) == 0:
         continue
@@ -334,6 +342,7 @@ for _, event_row in source_summaries.iterrows():
         'wf_length': wf_lengths,
         'eod_amplitude': eod_amps,
         'eod_width_us': eod_widths,
+        'eod_fwhm_us': calc_main_phase_fwhm(eod_snippets, snippet_p1_idc, snippet_p2_idc, snippet_p3_idc, rate, interp_factor=parameters['interp_factor']),
         'eod_amplitude_ratio': amp_ratios,
         'pulse_orientation': pulse_orientations,
         'fft_freq_max': fft_peak_freqs,
