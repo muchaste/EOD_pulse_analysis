@@ -104,6 +104,8 @@ CONTROL_BIPHASIC_PRESET = {
     'amplitude_ratio_max': 4.0,
     'peak_fft_freq_min': 50,
     'peak_fft_freq_max': 10000,
+    'min_fwhm_us': 15,
+    'max_fwhm_us': 550,
     'extraction_window_length_us': 4000,
     'search_window': 10,
     'extraction_window': 'fixed',
@@ -865,6 +867,8 @@ class ControlParameterConfigGUI:
             ('amplitude_ratio_max', 'Max Amplitude Ratio:', 4.0, float),
             ('peak_fft_freq_min', 'Min FFT Peak Frequency (Hz):', 50, float),
             ('peak_fft_freq_max', 'Max FFT Peak Frequency (Hz):', 10000, float),
+            ('min_fwhm_us', 'Min Largest-Phase FWHM (μs, bi-/triphasic):', 15, float),
+            ('max_fwhm_us', 'Max Largest-Phase FWHM (μs, bi-/triphasic):', 550, float),
             ('extraction_window_length_us', 'Waveform Window Length (μs):', 4000, float),
             ('extraction_window_factor', 'Waveform Window Factor:', 10.0, float),
             ('search_window', 'Search Window (samples):', 10, int),
@@ -955,9 +959,11 @@ class ControlParameterConfigGUI:
 
     def update_pulse_mode_field_states(self):
         """Biphasic detection (thunderfish) uses the slope/width-factor fields; monophasic detection uses
-        the minimum pulse distance. The amplitude ratio limits are not applied for monophasic pulses."""
+        the minimum pulse distance. The amplitude ratio limits and the FWHM limits of the largest phase are not
+        applied for monophasic pulses (their width limits act on the FWHM of P1)."""
         monophasic = self.param_vars['pulse_mode'].get() == 'monophasic'
-        for key in ('min_rel_slope_diff', 'width_fac_detection', 'amplitude_ratio_min', 'amplitude_ratio_max'):
+        for key in ('min_rel_slope_diff', 'width_fac_detection', 'amplitude_ratio_min', 'amplitude_ratio_max',
+                    'min_fwhm_us', 'max_fwhm_us'):
             self.pulse_entries[key].config(state='disabled' if monophasic else 'normal')
         self.pulse_entries['min_distance_us'].config(state='normal' if monophasic else 'disabled')
 
@@ -1045,6 +1051,8 @@ class ControlParameterConfigGUI:
                 errors.append("Detection threshold must be positive")
             if self.param_vars['min_width_us'].get() >= self.param_vars['max_width_us'].get():
                 errors.append("Min pulse width must be less than max pulse width")
+            if self.param_vars['min_fwhm_us'].get() >= self.param_vars['max_fwhm_us'].get():
+                errors.append("Min FWHM must be less than max FWHM")
             top_pct = self.param_vars['top_amplitude_percent'].get()
             if top_pct <= 0 or top_pct > 100:
                 errors.append("Top amplitude percent must be between 1 and 100")
